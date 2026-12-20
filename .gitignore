@@ -6,3 +6,4 @@
 !example.env
 .idea/
 .DS_Store
+.vscode/
