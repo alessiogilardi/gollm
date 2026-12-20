@@ -1,0 +1,34 @@
+# /etc/systemd/system/gollmd.service
+[Unit]
+Description=gollmd LLM gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/gollmd --config /etc/gollmd/config.yaml --listen 127.0.0.1:8080
+ExecReload=/bin/kill -HUP $MAINPID
+# Keys: KEY=value lines, owned by root with mode 0600.
+EnvironmentFile=/etc/gollmd/env
+
+# Soft limit of the Go runtime: the GC works harder as it gets close.
+Environment=GOMEMLIMIT=48MiB
+# Hard limits of the kernel. On Raspberry Pi OS the memory cgroup may need
+# "cgroup_enable=memory" in /boot/firmware/cmdline.txt.
+MemoryHigh=64M
+MemoryMax=96M
+
+Restart=on-failure
+RestartSec=5
+# Exit code 2 is a bad configuration: restarting would not help.
+RestartPreventExitStatus=2
+# Longer than the 30s gollmd waits for requests in flight.
+TimeoutStopSec=35
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
