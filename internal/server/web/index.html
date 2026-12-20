@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gollmd</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 1.5rem; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1rem; margin-top: 1.5rem; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: .25rem .75rem .25rem 0; white-space: nowrap;
+           border-bottom: 1px solid #8884; }
+  .bad { color: #d33; }
+</style>
+</head>
+<body>
+<h1>gollmd</h1>
+<p id="status">caricamento…</p>
+<h2>Provider</h2>
+<p id="providers"></p>
+<h2>Modelli</h2>
+<div class="scroll"><table id="targets"></table></div>
+<h2>429 recenti</h2>
+<div class="scroll"><table id="limits"></table></div>
+<h2>Richieste recenti</h2>
+<div class="scroll"><table id="recent"></table></div>
+<script>
+const $ = id => document.getElementById(id);
+const time = t => t ? new Date(t).toLocaleTimeString() : "";
+
+// Model names come from clients: only textContent is used, never innerHTML.
+function table(id, heads, rows) {
+  const el = $(id);
+  el.replaceChildren();
+  const add = (tag, cells, bad) => {
+    const tr = el.insertRow();
+    if (bad) tr.className = "bad";
+    for (const c of cells) {
+      const cell = document.createElement(tag);
+      cell.textContent = c;
+      tr.append(cell);
+    }
+  };
+  add("th", heads);
+  for (const r of rows) add("td", r.cells, r.bad);
+}
+
+const attemptRow = a => ({
+  bad: a.status >= 400 || !!a.error,
+  cells: [time(a.time), a.alias || "-", a.provider, a.model, a.status || "-",
+          a.latency_ms + " ms", a.prompt_tokens + " / " + a.completion_tokens, a.error || ""],
+});
+const attemptHeads = ["ora", "alias", "provider", "modello", "stato", "durata", "token in/out", "errore"];
+
+async function refresh() {
+  try {
+    const s = await (await fetch("stats")).json();
+    $("status").textContent = "attivo da " + s.uptime_seconds + " s, aggiornato alle " + time(Date.now());
+    $("providers").textContent = s.providers
+      .map(p => p.name + (p.key_set ? "" : " (chiave mancante)")).join(", ");
+    table("targets",
+      ["provider", "modello", "richieste", "errori", "429", "token in", "token out", "media ms", "p95 ms", "cooldown fino a"],
+      s.targets.map(t => ({ cells: [t.provider, t.model, t.requests, t.errors, t.rate_limited,
+        t.prompt_tokens, t.completion_tokens, Math.round(t.latency_avg_ms), Math.round(t.latency_p95_ms),
+        time(t.last_cooldown_until)] })));
+    table("limits", attemptHeads, s.rate_limits.map(attemptRow));
+    table("recent", attemptHeads, s.recent.map(attemptRow));
+  } catch (e) {
+    $("status").textContent = "gateway non raggiungibile";
+  }
+  // Schedule the next poll only when this one is done, so they never pile up.
+  setTimeout(refresh, 2000);
+}
+refresh();
+</script>
+</body>
+</html>
