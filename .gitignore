@@ -1,0 +1,7 @@
+/dist/
+/gollmd
+.env
+*.env
+!deploy/gollmd.env.example
+.idea/
+.DS_Store
