@@ -1,0 +1,83 @@
+package metrics
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCounters(t *testing.T) {
+	r := New()
+	r.Record(Attempt{Provider: "a", Model: "m", Status: 200, Latency: 10 * time.Millisecond, PromptTokens: 3, CompletionTokens: 4})
+	r.Record(Attempt{Provider: "a", Model: "m", Status: 429, Latency: 30 * time.Millisecond})
+	r.Record(Attempt{Provider: "a", Model: "m", Error: "timeout", Latency: 20 * time.Millisecond})
+	r.Cooldown("a", "m", time.Unix(100, 0))
+
+	s := r.Snapshot()
+	if len(s.Targets) != 1 {
+		t.Fatalf("targets = %+v", s.Targets)
+	}
+	got := s.Targets[0]
+	if got.Requests != 3 || got.Errors != 2 || got.RateLimited != 1 {
+		t.Errorf("counts = %+v", got)
+	}
+	if got.PromptTokens != 3 || got.CompletionTokens != 4 {
+		t.Errorf("tokens = %+v", got)
+	}
+	if got.LatencyAvgMS != 20 || got.LatencyP95MS != 30 {
+		t.Errorf("latency avg=%v p95=%v", got.LatencyAvgMS, got.LatencyP95MS)
+	}
+	if got.CooldownUntil == nil || !got.CooldownUntil.Equal(time.Unix(100, 0)) {
+		t.Errorf("cooldown = %v", got.CooldownUntil)
+	}
+	if len(s.Recent) != 3 || s.Recent[0].Error != "timeout" {
+		t.Errorf("recent must be newest first: %+v", s.Recent)
+	}
+	if len(s.RateLimits) != 1 {
+		t.Errorf("rate limits = %+v", s.RateLimits)
+	}
+}
+
+func TestWindowsAreBounded(t *testing.T) {
+	r := New()
+	for i := 1; i <= 250; i++ {
+		r.Record(Attempt{Provider: "a", Model: "m", Status: 200, Latency: time.Duration(i) * time.Millisecond})
+	}
+	s := r.Snapshot()
+	if len(s.Recent) != recentSize {
+		t.Errorf("recent = %d", len(s.Recent))
+	}
+	// The window holds the samples 151..250.
+	if s.Targets[0].LatencyAvgMS != 200.5 || s.Targets[0].LatencyP95MS != 245 {
+		t.Errorf("window = %+v", s.Targets[0])
+	}
+}
+
+func TestTargetCardinalityIsBounded(t *testing.T) {
+	r := New()
+	for i := range maxTargets + 50 {
+		r.Record(Attempt{Provider: "a", Model: fmt.Sprint(i), Status: 200})
+	}
+	if n := len(r.Snapshot().Targets); n > maxTargets+1 {
+		t.Errorf("targets = %d", n)
+	}
+}
+
+func TestPrometheus(t *testing.T) {
+	r := New()
+	r.Record(Attempt{Provider: "a", Model: `m"x\y`, Status: 429, Latency: 1500 * time.Millisecond})
+	var b strings.Builder
+	r.WritePrometheus(&b)
+	for _, want := range []string{
+		`# TYPE gollm_requests_total counter`,
+		`gollm_requests_total{provider="a",model="m\"x\\y"} 1`,
+		`gollm_rate_limited_total{provider="a",model="m\"x\\y"} 1`,
+		`gollm_latency_p95_seconds{provider="a",model="m\"x\\y"} 1.5`,
+		`gollm_tokens_total{provider="a",model="m\"x\\y",type="prompt"} 0`,
+	} {
+		if !strings.Contains(b.String(), want+"\n") {
+			t.Errorf("missing %q in:\n%s", want, b.String())
+		}
+	}
+}
