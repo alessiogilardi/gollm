@@ -1,0 +1,266 @@
+# gollm
+
+Un gateway LLM leggero in un singolo binario, `gollmd`, con un endpoint compatibile con l'API
+OpenAI. I tuoi progetti conoscono solo un `base_url` e un nome logico di modello (**alias**);
+quali provider usare, e in che ordine, lo decide la config del gateway.
+
+```
+progetto ──> gollmd ──> Groq
+                   ├──> Google Gemini
+                   └──> OpenRouter
+```
+
+Pensato per un Raspberry Pi 3: circa 12 MB di RAM a riposo, una sola dipendenza (il parser YAML).
+
+## Installazione
+
+Serve Go 1.27 o successivo.
+
+```sh
+make build                      # crea dist/gollmd per questa macchina
+export GROQ_API_KEY=... GEMINI_API_KEY=... OPENROUTER_API_KEY=...
+./dist/gollmd --config examples/gollmd.yaml
+```
+
+Se una chiave manca, il gateway parte lo stesso e lo segnala nei log.
+
+## Uso con l'SDK OpenAI
+
+Cambia solo `base_url`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")  # o la chiave del gateway
+reply = client.chat.completions.create(
+    model="fast",  # un alias, oppure "provider/modello"
+    messages=[{"role": "user", "content": "Ciao!"}],
+)
+print(reply.choices[0].message.content)
+```
+
+`examples/smoke.py` prova elenco modelli, risposta normale e streaming contro i provider veri.
+
+## Endpoint
+
+| Endpoint | Cosa fa | Chiave del gateway |
+|---|---|---|
+| `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se configurata |
+| `GET /v1/models` | Elenca gli alias | sì, se configurata |
+| `GET /healthz` | Risponde `{"status":"ok"}` | no |
+| `GET /stats` | Contatori, richieste recenti e 429 in JSON | no |
+| `GET /metrics` | Formato testuale Prometheus | no |
+| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi | no |
+
+## Configurazione
+
+File YAML, indicato con `--config` o con la variabile `GOLLM_CONFIG`. L'esempio completo è in
+[`examples/gollmd.yaml`](examples/gollmd.yaml).
+
+```yaml
+providers:
+  groq:
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY     # nome della variabile, mai la chiave
+    # include_usage: true
+aliases:
+  fast:
+    strategy: priority            # priority (default) | round-robin
+    failover: true                # default false
+    targets:
+      - {provider: groq, model: openai/gpt-oss-20b}
+```
+
+| Campo | Default | Significato |
+|---|---|---|
+| `server.api_key_env` | nessuno | Variabile con la chiave richiesta su `/v1/*`. Se è indicata ma vuota, il gateway non parte. |
+| `server.max_body_bytes` | 10 MiB | Oltre questa soglia risponde 413. |
+| `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
+| `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
+| `cooldown.rate_limit` | `60s` | Dopo un 429 senza `Retry-After`. |
+| `cooldown.error` | `15s` | Dopo errore di rete, timeout o 5xx. `0s` lo disattiva. |
+| `providers.*.include_usage` | `false` | Aggiunge `stream_options.include_usage` alle richieste in streaming. |
+
+I campi sconosciuti sono un errore, così un refuso non passa inosservato. I nomi di alias e
+provider non possono contenere `/`.
+
+### Strategia e failover
+
+| Strategia | `failover: false` | `failover: true` |
+|---|---|---|
+| `priority` | Sempre la prima destinazione, anche se è in cooldown. | Dalla prima disponibile, scendendo nella lista. |
+| `round-robin` | Una destinazione a turno, saltando quelle in cooldown. | Come a sinistra, ma se fallisce prova le altre. |
+
+Con `failover: true`, se tutte le destinazioni sono in cooldown vengono riprovate comunque.
+
+- **Si passa alla successiva** con errore di rete, timeout, 401, 403, 404, 408, 429, 5xx e
+  chiave mancante.
+- **Gli altri stati** (400 in particolare) tornano al client così come arrivano. Anche il `402`
+  (credito esaurito, usato da OpenRouter) rientra in questo caso e **non** fa scattare il failover.
+- **Se falliscono tutti**, il client riceve `429` con `Retry-After` se erano tutti 429, `504` se
+  erano tutti timeout, altrimenti `502`, con l'elenco dei tentativi.
+
+Il cooldown riguarda la coppia **provider + modello**.
+
+### `include_usage`: perché è spento
+
+Senza questo campo molti provider non inviano i token in streaming, e le metriche li contano
+come zero. Accenderlo ha due rischi:
+
+- un provider che non lo riconosce può rispondere `400`, che **non** fa scattare il failover;
+- il client riceve un chunk finale in più, con `choices` vuoto.
+
+Se il client invia già `stream_options`, il gateway non lo modifica.
+
+### Ricarica a caldo
+
+```sh
+kill -HUP <pid>          # oppure: systemctl reload gollmd
+```
+
+Le richieste in corso continuano con la config con cui sono partite. Se il nuovo file è errato
+resta attiva la config precedente. Contatori e cooldown non si azzerano. L'indirizzo di ascolto
+non cambia, e le variabili d'ambiente di un processo avviato nemmeno: per una chiave nuova serve
+un riavvio.
+
+## Sicurezza
+
+- Le chiavi stanno solo nelle variabili d'ambiente. Non compaiono in log, `/stats` o `/metrics`.
+- L'ascolto di default è `127.0.0.1:8080`.
+- Se ascolti sulla rete (`--listen 0.0.0.0:8080`) configura `server.api_key_env`. `/stats`,
+  `/metrics` e la pagina web restano aperti: mostrano provider, modelli e conteggi, mai chiavi
+  o contenuti.
+- Il gateway parla HTTP. Fuori da una rete fidata mettici davanti un proxy con TLS.
+
+## Contratto del sottoprocesso
+
+Utile per systemd e per il futuro wrapper Python.
+
+```sh
+gollmd --config config.yaml --listen 127.0.0.1:0    # porta 0 = una porta libera
+```
+
+1. Quando è pronto scrive su **stdout** una sola riga JSON:
+   `{"address":"127.0.0.1:54321","event":"ready","pid":1234,"port":54321,"version":"..."}`
+2. I log vanno solo su **stderr**. Chi lancia il processo deve leggerli o scartarli, altrimenti
+   un pipe pieno lo blocca.
+3. `GET /healthz` risponde `200 {"status":"ok"}`.
+4. `SIGHUP` ricarica la config. `SIGTERM` e `SIGINT` smettono di accettare connessioni e
+   attendono fino a 30 secondi le richieste in corso. Un secondo segnale termina subito.
+
+| Codice d'uscita | Significato |
+|---|---|
+| `0` | Chiusura normale (anche se dopo 30 s ha dovuto interrompere delle richieste) |
+| `1` | Errore di esecuzione, per esempio porta occupata |
+| `2` | Flag o configurazione non validi |
+
+Su Windows i segnali Unix non esistono: `SIGHUP` non è utilizzabile e la chiusura con
+`terminate()` non è graceful.
+
+## Raspberry Pi 3
+
+Cross-compila dal tuo computer. I binari sono statici e non richiedono nulla sul Pi.
+
+```sh
+make dist
+# Raspberry Pi OS a 64 bit: gollmd-linux-arm64 ; a 32 bit: gollmd-linux-armv7
+scp dist/gollmd-linux-arm64 pi@raspberrypi:/tmp/gollmd
+```
+
+Sul Pi:
+
+```sh
+sudo install -m 755 /tmp/gollmd /usr/local/bin/gollmd
+sudo install -d /etc/gollmd
+sudo install -m 644 gollmd.yaml /etc/gollmd/config.yaml
+sudo install -m 600 gollmd.env /etc/gollmd/env           # parti da deploy/gollmd.env.example
+sudo install -m 644 gollmd.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now gollmd
+```
+
+## Consumo di memoria
+
+Misurato su macOS arm64 (RSS) con 50 stream concorrenti contro un finto upstream:
+
+| Scenario | RSS |
+|---|---|
+| A riposo | 12 MB |
+| 50 stream, prompt da 4 KB | 27 MB |
+| 50 stream, prompt da 200 KB | 55–58 MB |
+
+L'obiettivo di 30 MB è rispettato con prompt normali, **non** con 50 prompt molto grandi insieme,
+perché le richieste passano per la memoria per essere riscritte. `GOGC=20` porta l'ultimo caso a
+circa 47 MB, al prezzo di più CPU. I valori su Linux ARM saranno diversi: rimisura sul Pi.
+
+```sh
+GOOS=linux GOARCH=arm64 go build -o dist/memtest ./tools/memtest   # poi copialo sul Pi
+./memtest -bin /usr/local/bin/gollmd
+```
+
+## Sviluppo
+
+```sh
+make check    # gofmt, go vet, go test -race
+```
+
+```
+cmd/gollmd/        avvio, flag, riga "ready", segnali
+internal/config/   lettura YAML, validazione, default
+internal/router/   alias, strategie, cooldown
+internal/proxy/    chiamate ai provider, failover, streaming
+internal/metrics/  contatori, latenze, richieste recenti, Prometheus
+internal/server/   endpoint, autenticazione, pagina web
+```
+
+## Decisioni di progetto
+
+**Go e libreria standard.** Un binario statico, senza runtime da installare, con un server HTTP
+di qualità già incluso. `internal/` impedisce che altri moduli dipendano dai pacchetti interni,
+che così si possono cambiare liberamente.
+
+**YAML, unica dipendenza (`go.yaml.in/yaml/v4`).** La config si scrive a mano: i commenti e la
+leggibilità valgono una dipendenza. È il modulo mantenuto dall'organizzazione YAML.
+
+**Binario `gollmd`.** Esistono già altri progetti Go chiamati `gollm`; la `d` indica un servizio.
+
+**Corpo della richiesta inoltrato com'è.** Il gateway lo legge come mappa di campi e cambia solo
+`model` (ed eventualmente `stream_options`). I parametri nuovi delle API passano senza
+aggiornare il gateway.
+
+**Timeout solo sugli header.** Un timeout totale troncherebbe gli stream lunghi.
+
+**Failover solo prima del primo byte.** Dopo, stato e parte della risposta sono già al client:
+accodare l'output di un altro modello produrrebbe una risposta corrotta. Il gateway legge il
+primo blocco prima di rispondere, così una connessione che cade subito può ancora essere
+recuperata. Se lo stream si interrompe dopo, chiude la connessione, così il client non scambia
+una risposta monca per completa.
+
+**Errori del gateway invece di quelli del provider.** Un 401 di Groq inoltrato al client
+sembrerebbe una chiave del gateway sbagliata. I corpi d'errore dei provider non vengono
+riportati, perché possono contenere dettagli sull'account.
+
+**Cooldown per provider + modello.** I limiti sono spesso per modello. Un breve cooldown anche
+su timeout e 5xx evita che ogni richiesta aspetti un provider bloccato.
+
+**Failover spento di default.** Il cambio automatico di provider è una scelta esplicita per alias.
+
+**Token letti dalla coda della risposta.** Si conservano solo gli ultimi KB, senza analizzare il
+contenuto: poca memoria e nessuna attesa aggiunta allo stream.
+
+**Metriche in RAM, limitate.** Ultimi 100 tentativi, ultimi 100 429, 100 campioni di latenza per
+destinazione, al massimo 200 destinazioni (i nomi passthrough arrivano dai client). Niente
+database e nessuna scrittura sulla SD.
+
+**Ricarica con puntatore atomico.** La config non viene mai modificata: se ne costruisce una nuova
+e si scambia il puntatore. Nessun lock sul percorso delle richieste.
+
+### Cosa contano le metriche
+
+Ogni **tentativo** verso un provider è una richiesta: una chiamata con failover ne conta due. La
+latenza è la durata totale, stream compreso.
+
+## Possibili estensioni
+
+- Snapshot JSON periodico dei contatori, con scritture rare per non consumare la SD (oggi i
+  contatori si azzerano al riavvio).
+- Wrapper Python che avvia `gollmd` come sottoprocesso.
