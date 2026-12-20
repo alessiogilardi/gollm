@@ -1,0 +1,106 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const minimal = `
+providers:
+  groq:
+    base_url: https://api.groq.com/openai/v1/
+    api_key_env: TEST_GROQ_KEY
+aliases:
+  fast:
+    targets:
+      - {provider: groq, model: some-model}
+`
+
+func TestParseAppliesDefaults(t *testing.T) {
+	c, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Timeouts.StreamHeader != 30*time.Second || c.Timeouts.Header != 120*time.Second {
+		t.Errorf("timeouts = %+v", c.Timeouts)
+	}
+	if c.Cooldown.RateLimit != time.Minute || c.Cooldown.Error != 15*time.Second {
+		t.Errorf("cooldown = %+v", c.Cooldown)
+	}
+	a := c.Aliases["fast"]
+	if a.Strategy != Priority || a.Failover {
+		t.Errorf("alias defaults = %+v", a)
+	}
+	if got := c.Providers["groq"].BaseURL; got != "https://api.groq.com/openai/v1" {
+		t.Errorf("base_url = %q, want no trailing slash", got)
+	}
+	if c.Server.MaxBodyBytes != 10<<20 {
+		t.Errorf("max body = %d", c.Server.MaxBodyBytes)
+	}
+}
+
+func TestParseOverridesDefaults(t *testing.T) {
+	c, err := Parse([]byte(minimal + `
+timeouts: {stream_header: 5s}
+cooldown: {error: 0s}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Timeouts.StreamHeader != 5*time.Second || c.Timeouts.Header != 120*time.Second {
+		t.Errorf("timeouts = %+v", c.Timeouts)
+	}
+	if c.Cooldown.Error != 0 || c.Cooldown.RateLimit != time.Minute {
+		t.Errorf("cooldown = %+v", c.Cooldown)
+	}
+}
+
+func TestParseRejectsInvalidConfig(t *testing.T) {
+	cases := map[string]struct{ yaml, want string }{
+		"unknown field":      {minimal + "stategy: x\n", "stategy"},
+		"unknown provider":   {strings.Replace(minimal, "provider: groq", "provider: nope", 1), "nope"},
+		"bad strategy":       {strings.Replace(minimal, "    targets:", "    strategy: random\n    targets:", 1), "random"},
+		"slash in alias":     {strings.Replace(minimal, "  fast:", "  a/b:", 1), "a/b"},
+		"no targets":         {"aliases:\n  x: {targets: []}\n", "target"},
+		"bad url":            {strings.Replace(minimal, "https://api.groq.com/openai/v1/", "api.groq.com", 1), "base_url"},
+		"credentials in url": {strings.Replace(minimal, "https://api.groq.com", "https://u:p@api.groq.com", 1), "base_url"},
+		"zero timeout":       {minimal + "timeouts: {stream_header: 0s}\n", "timeout"},
+		"empty file":         {"", "empty"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want mention of %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadReadsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(path, []byte(minimal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMissingKeys(t *testing.T) {
+	c, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_GROQ_KEY", "")
+	if got := c.MissingKeys(); len(got) != 1 || got[0] != "TEST_GROQ_KEY" {
+		t.Errorf("missing = %v", got)
+	}
+	t.Setenv("TEST_GROQ_KEY", "x")
+	if got := c.MissingKeys(); len(got) != 0 {
+		t.Errorf("missing = %v", got)
+	}
+}

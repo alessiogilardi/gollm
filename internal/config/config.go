@@ -1,0 +1,170 @@
+// Package config loads and validates the gateway YAML configuration.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v4"
+)
+
+// Routing strategies of an alias.
+const (
+	Priority   = "priority"
+	RoundRobin = "round-robin"
+)
+
+// Config is the whole configuration file.
+//
+// A Config is never modified after Parse returns it: a reload builds a new one
+// and swaps the pointer, so requests in flight keep the one they started with.
+type Config struct {
+	Server    Server              `yaml:"server"`
+	Timeouts  Timeouts            `yaml:"timeouts"`
+	Cooldown  Cooldown            `yaml:"cooldown"`
+	Providers map[string]Provider `yaml:"providers"`
+	Aliases   map[string]Alias    `yaml:"aliases"`
+}
+
+// Server holds the settings of the gateway's own endpoint.
+type Server struct {
+	// APIKeyEnv names the variable holding the gateway key. Empty: no auth.
+	APIKeyEnv    string `yaml:"api_key_env"`
+	MaxBodyBytes int64  `yaml:"max_body_bytes"`
+}
+
+// Timeouts bound the wait for the response headers only, never the whole
+// response: a total timeout would cut long streams.
+type Timeouts struct {
+	StreamHeader time.Duration `yaml:"stream_header"`
+	Header       time.Duration `yaml:"header"`
+}
+
+// Cooldown says for how long a failing target is skipped.
+type Cooldown struct {
+	RateLimit time.Duration `yaml:"rate_limit"` // 429 without Retry-After
+	Error     time.Duration `yaml:"error"`      // network error, timeout, 5xx; 0 disables
+}
+
+// Provider is an OpenAI-compatible upstream.
+type Provider struct {
+	BaseURL      string `yaml:"base_url"`
+	APIKeyEnv    string `yaml:"api_key_env"`
+	IncludeUsage bool   `yaml:"include_usage"`
+}
+
+// Alias is a logical model name.
+type Alias struct {
+	Strategy string   `yaml:"strategy"`
+	Failover bool     `yaml:"failover"`
+	Targets  []Target `yaml:"targets"`
+}
+
+// Target is one real model at one provider.
+type Target struct {
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+}
+
+// Load reads and validates a configuration file.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return c, nil
+}
+
+// Parse decodes and validates YAML.
+func Parse(data []byte) (*Config, error) {
+	if strings.TrimSpace(string(data)) == "" {
+		return nil, errors.New("config is empty")
+	}
+	// Defaults are set before decoding, so that only the keys present in the
+	// file overwrite them and an explicit 0 stays distinguishable.
+	c := &Config{
+		Server:   Server{MaxBodyBytes: 10 << 20},
+		Timeouts: Timeouts{StreamHeader: 30 * time.Second, Header: 120 * time.Second},
+		Cooldown: Cooldown{RateLimit: time.Minute, Error: 15 * time.Second},
+	}
+	// Unknown fields are errors: a typo must not be silently ignored.
+	if err := yaml.Load(data, c, yaml.WithKnownFields()); err != nil {
+		return nil, err
+	}
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// validate checks the configuration and normalises it.
+func (c *Config) validate() error {
+	if c.Server.MaxBodyBytes <= 0 {
+		return errors.New("server.max_body_bytes must be positive")
+	}
+	if c.Timeouts.Header <= 0 || c.Timeouts.StreamHeader <= 0 {
+		return errors.New("every timeout must be positive")
+	}
+	if c.Cooldown.RateLimit < 0 || c.Cooldown.Error < 0 {
+		return errors.New("cooldown durations cannot be negative")
+	}
+	for name, p := range c.Providers {
+		if name == "" || strings.Contains(name, "/") {
+			return fmt.Errorf("provider %q: name must be non-empty and without '/'", name)
+		}
+		u, err := url.Parse(p.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			// The value is not echoed: it could contain a credential.
+			return fmt.Errorf("provider %q: base_url must be a plain http(s) URL, without credentials or query", name)
+		}
+		p.BaseURL = strings.TrimRight(p.BaseURL, "/")
+		c.Providers[name] = p
+	}
+	for name, a := range c.Aliases {
+		// A '/' is reserved for the "provider/model" passthrough syntax.
+		if name == "" || strings.Contains(name, "/") {
+			return fmt.Errorf("alias %q: name must be non-empty and without '/'", name)
+		}
+		if a.Strategy == "" {
+			a.Strategy = Priority
+		}
+		if a.Strategy != Priority && a.Strategy != RoundRobin {
+			return fmt.Errorf("alias %q: unknown strategy %q", name, a.Strategy)
+		}
+		if len(a.Targets) == 0 {
+			return fmt.Errorf("alias %q: needs at least one target", name)
+		}
+		for _, t := range a.Targets {
+			if _, ok := c.Providers[t.Provider]; !ok {
+				return fmt.Errorf("alias %q: unknown provider %q", name, t.Provider)
+			}
+			if t.Model == "" {
+				return fmt.Errorf("alias %q: target of %q has no model", name, t.Provider)
+			}
+		}
+		c.Aliases[name] = a
+	}
+	return nil
+}
+
+// MissingKeys lists the provider key variables that are not set, sorted.
+func (c *Config) MissingKeys() []string {
+	var missing []string
+	for _, p := range c.Providers {
+		if p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) == "" {
+			missing = append(missing, p.APIKeyEnv)
+		}
+	}
+	slices.Sort(missing)
+	return slices.Compact(missing)
+}
