@@ -29,7 +29,7 @@ Se una chiave manca, il gateway parte lo stesso e lo segnala nei log.
 Go non legge `.env` da solo. Per questo `gollmd` ha il flag `--env-file`:
 
 ```sh
-cp deploy/gollmd.env.example .env      # compila i valori; .env è in .gitignore
+cp example.env .env                    # compila i valori; .env è in .gitignore
 ./dist/gollmd --config examples/gollmd.yaml --env-file .env
 ```
 

@@ -3,5 +3,6 @@
 .env
 *.env
 !deploy/gollmd.env.example
+!example.env
 .idea/
 .DS_Store
