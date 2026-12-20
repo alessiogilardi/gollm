@@ -1,0 +1,374 @@
+// Package proxy forwards chat completions to the upstream providers,
+// with failover between targets.
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/alessiogilardi/gollm/internal/config"
+	"github.com/alessiogilardi/gollm/internal/metrics"
+	"github.com/alessiogilardi/gollm/internal/router"
+)
+
+const bufferSize = 8 << 10
+
+var errHeaderTimeout = errors.New("timeout waiting for response headers")
+
+// Proxy forwards requests. It is safe for concurrent use.
+type Proxy struct {
+	router  *router.Router
+	metrics *metrics.Registry
+	client  *http.Client
+}
+
+// New returns a Proxy with its own connection pool.
+func New(rt *router.Router, reg *metrics.Registry) *Proxy {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = 16 // the default, 2, would reconnect under load
+	// Transparent gzip would buffer the stream while decompressing.
+	transport.DisableCompression = true
+	// No Client.Timeout: it would also limit the body and cut long streams.
+	return &Proxy{router: rt, metrics: reg, client: &http.Client{Transport: transport}}
+}
+
+// request is a client request after parsing.
+type request struct {
+	fields map[string]json.RawMessage // the whole body, forwarded as it is
+	model  string
+	stream bool
+}
+
+// Chat handles POST /v1/chat/completions using one configuration snapshot.
+func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config) {
+	req, ok := parseRequest(w, r, cfg.Server.MaxBodyBytes)
+	if !ok {
+		return
+	}
+	plan, err := p.router.Plan(cfg, req.model)
+	if err != nil {
+		WriteError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", err.Error())
+		return
+	}
+
+	var failures []failure
+	for _, target := range plan.Targets {
+		attempt := metrics.Attempt{
+			Time: time.Now(), Alias: plan.Alias, Stream: req.stream,
+			Provider: target.Provider, Model: target.Model,
+		}
+		res, fail := p.send(r.Context(), cfg, target, req)
+		if r.Context().Err() != nil {
+			// The client left: that says nothing about the provider.
+			if res != nil {
+				res.close()
+			}
+			return
+		}
+		if fail != nil {
+			p.cooldown(cfg, target, fail)
+			attempt.Status, attempt.Error = fail.status, fail.reason
+			attempt.Latency = time.Since(attempt.Time)
+			p.metrics.Record(attempt)
+			slog.Warn("upstream attempt failed", "provider", target.Provider, "model", target.Model, "reason", fail.reason)
+			failures = append(failures, *fail)
+			continue
+		}
+		p.relay(w, r, cfg, target, req, res, attempt)
+		return
+	}
+	p.allFailed(w, failures)
+}
+
+func parseRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, bool) {
+	var req request
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			WriteError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "body_too_large", "request body too large")
+		} else {
+			WriteError(w, http.StatusBadRequest, "invalid_request_error", "bad_body", "cannot read the request body")
+		}
+		return req, false
+	}
+	if err := json.Unmarshal(body, &req.fields); err != nil || req.fields == nil {
+		WriteError(w, http.StatusBadRequest, "invalid_request_error", "bad_json", "the body must be a JSON object")
+		return req, false
+	}
+	if json.Unmarshal(req.fields["model"], &req.model) != nil || req.model == "" {
+		WriteError(w, http.StatusBadRequest, "invalid_request_error", "missing_model", `"model" must be a non-empty string`)
+		return req, false
+	}
+	// A missing or odd "stream" means false; the provider validates it.
+	_ = json.Unmarshal(req.fields["stream"], &req.stream)
+	return req, true
+}
+
+// failure is an attempt after which the next target can be tried.
+type failure struct {
+	target     config.Target
+	status     int // 0: no response
+	reason     string
+	timeout    bool
+	local      bool          // our own misconfiguration: nothing to wait out
+	retryAfter time.Duration // from the Retry-After header, 0 if absent
+}
+
+// response is a usable upstream response, whose first chunk is already read.
+type response struct {
+	*http.Response
+	first  []byte
+	eof    bool // the body ended with the first chunk
+	cancel context.CancelCauseFunc
+}
+
+func (r *response) close() {
+	r.Body.Close()
+	r.cancel(nil)
+}
+
+// retriable says whether another target could answer where this one did not.
+// A 400 and the other client errors would fail everywhere, so they go back.
+func retriable(status int) bool {
+	switch status {
+	case 401, 403, 404, 408, 429:
+		return true
+	}
+	return status >= 500
+}
+
+// send makes one attempt. It returns either a response or a failure.
+func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Target, req request) (*response, *failure) {
+	provider := cfg.Providers[target.Provider]
+	fail := &failure{target: target}
+
+	var key string
+	if provider.APIKeyEnv != "" {
+		if key = strings.TrimSpace(os.Getenv(provider.APIKeyEnv)); key == "" {
+			fail.reason = "environment variable " + provider.APIKeyEnv + " is not set"
+			fail.local = true
+			return nil, fail
+		}
+	}
+	body, err := buildBody(req, target.Model, provider.IncludeUsage)
+	if err != nil {
+		fail.reason, fail.local = "cannot encode the request", true
+		return nil, fail
+	}
+
+	// The timer covers only the wait for the headers: it is stopped as soon as
+	// they arrive, so the body can then take as long as it needs.
+	timeout := cfg.Timeouts.Header
+	if req.stream {
+		timeout = cfg.Timeouts.StreamHeader
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	timer := time.AfterFunc(timeout, func() { cancel(errHeaderTimeout) })
+
+	out, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.BaseURL+"/chat/completions", bytes.NewReader(body))
+	var res *http.Response
+	if err == nil {
+		out.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			out.Header.Set("Authorization", "Bearer "+key)
+		}
+		res, err = p.client.Do(out)
+	}
+	if !timer.Stop() || err != nil {
+		if res != nil {
+			res.Body.Close()
+		}
+		if errors.Is(context.Cause(ctx), errHeaderTimeout) {
+			fail.reason, fail.timeout = errHeaderTimeout.Error(), true
+		} else {
+			fail.reason = "network error: " + err.Error()
+		}
+		cancel(nil)
+		return nil, fail
+	}
+
+	result := &response{Response: res, cancel: cancel}
+	if retriable(res.StatusCode) {
+		fail.status, fail.reason = res.StatusCode, strconv.Itoa(res.StatusCode)
+		fail.retryAfter = retryAfter(res.Header.Get("Retry-After"))
+		// Drain a little so the connection can be reused. The body is not
+		// kept: provider errors may contain account details.
+		io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+		result.close()
+		return nil, fail
+	}
+
+	// Read the first chunk before anything is sent to the client: if the
+	// connection breaks here, the next target can still be tried.
+	buf := make([]byte, bufferSize)
+	n := 0
+	for n == 0 && err == nil {
+		n, err = res.Body.Read(buf)
+	}
+	if n == 0 && !errors.Is(err, io.EOF) {
+		result.close()
+		fail.reason = "connection lost before the first byte: " + err.Error()
+		return nil, fail
+	}
+	result.first, result.eof = buf[:n], errors.Is(err, io.EOF)
+	return result, nil
+}
+
+// buildBody sets the real model name and, if asked, stream_options.
+func buildBody(req request, model string, includeUsage bool) ([]byte, error) {
+	fields := make(map[string]json.RawMessage, len(req.fields)+1)
+	for k, v := range req.fields {
+		fields[k] = v
+	}
+	name, err := json.Marshal(model)
+	if err != nil {
+		return nil, err
+	}
+	fields["model"] = name
+	if _, set := fields["stream_options"]; includeUsage && req.stream && !set {
+		fields["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+	}
+	return json.Marshal(fields)
+}
+
+// relay copies the upstream response to the client.
+//
+// From the first byte written here there is no failover any more: the status
+// line and part of the answer are already at the client, and gluing the output
+// of a second model to them would produce a corrupted response.
+func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config, target config.Target,
+	req request, res *response, attempt metrics.Attempt) {
+	defer res.close()
+
+	for _, h := range []string{"Content-Type", "Cache-Control", "Retry-After", "X-Request-Id"} {
+		if v := res.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
+	}
+	w.WriteHeader(res.StatusCode)
+
+	// The content is never parsed: only the last bytes are kept, for "usage".
+	var tail tailBuffer
+	flusher := http.NewResponseController(w)
+	chunk, eof := res.first, res.eof
+	buf := make([]byte, bufferSize)
+	var upstreamErr error
+	for {
+		if len(chunk) > 0 {
+			tail.add(chunk)
+			if _, err := w.Write(chunk); err != nil {
+				break // the client left
+			}
+			if req.stream {
+				// Send each chunk now instead of waiting for a full buffer.
+				_ = flusher.Flush()
+			}
+		}
+		if eof {
+			break
+		}
+		n, err := res.Body.Read(buf)
+		chunk = buf[:n]
+		if errors.Is(err, io.EOF) {
+			eof = true
+		} else if err != nil {
+			upstreamErr = err
+			break
+		}
+	}
+
+	attempt.Status = res.StatusCode
+	attempt.PromptTokens, attempt.CompletionTokens = tail.usage()
+	attempt.Latency = time.Since(attempt.Time)
+	if upstreamErr != nil && r.Context().Err() == nil {
+		attempt.Error = "stream interrupted"
+		p.cooldown(cfg, target, &failure{})
+		p.metrics.Record(attempt)
+		slog.Warn("upstream stream interrupted", "provider", target.Provider, "model", target.Model, "error", upstreamErr)
+		// Abort the connection, so the client does not take a truncated
+		// answer for a complete one.
+		panic(http.ErrAbortHandler)
+	}
+	p.metrics.Record(attempt)
+}
+
+// cooldown skips the target for a while, depending on why it failed.
+func (p *Proxy) cooldown(cfg *config.Config, target config.Target, f *failure) {
+	var d time.Duration
+	switch {
+	case f.status == http.StatusTooManyRequests:
+		if d = f.retryAfter; d == 0 {
+			d = cfg.Cooldown.RateLimit
+		}
+	case f.status >= 500 || f.status == 0 && !f.local:
+		d = cfg.Cooldown.Error
+	}
+	if d <= 0 {
+		return
+	}
+	until := time.Now().Add(d)
+	p.router.Cooldown(target, until)
+	p.metrics.Cooldown(target.Provider, target.Model, until)
+}
+
+// retryAfter reads the header, given in seconds or as an HTTP date.
+func retryAfter(v string) time.Duration {
+	if s, err := strconv.Atoi(v); err == nil && s > 0 {
+		return time.Duration(s) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return max(time.Until(t), 0)
+	}
+	return 0
+}
+
+// allFailed answers with a gateway error. Upstream statuses are not forwarded:
+// a provider's 401 would look to the client like a wrong gateway key.
+func (p *Proxy) allFailed(w http.ResponseWriter, failures []failure) {
+	rateLimited, timeouts := 0, 0
+	var reasons []string
+	var wait time.Duration
+	for _, f := range failures {
+		reasons = append(reasons, fmt.Sprintf("%s/%s: %s", f.target.Provider, f.target.Model, f.reason))
+		if f.timeout {
+			timeouts++
+		}
+		if f.status == http.StatusTooManyRequests {
+			rateLimited++
+			if left := p.router.Remaining(f.target); wait == 0 || left < wait {
+				wait = left
+			}
+		}
+	}
+	status := http.StatusBadGateway
+	switch len(failures) {
+	case rateLimited:
+		status = http.StatusTooManyRequests
+		w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(wait.Seconds())), 1)))
+	case timeouts:
+		status = http.StatusGatewayTimeout
+	}
+	WriteError(w, status, "upstream_error", "all_targets_failed",
+		"all upstream targets failed: "+strings.Join(reasons, "; "))
+}
+
+// WriteError answers in the OpenAI error format, which the SDKs understand.
+func WriteError(w http.ResponseWriter, status int, kind, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]string{"message": message, "type": kind, "code": code},
+	})
+}

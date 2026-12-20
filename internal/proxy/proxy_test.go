@@ -1,0 +1,377 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alessiogilardi/gollm/internal/config"
+	"github.com/alessiogilardi/gollm/internal/metrics"
+	"github.com/alessiogilardi/gollm/internal/router"
+)
+
+const okBody = `{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":3,"completion_tokens":5}}`
+
+// upstream is a fake provider that counts its calls and keeps the last request.
+type upstream struct {
+	*httptest.Server
+	calls atomic.Int32
+	body  atomic.Value // map[string]any
+	auth  atomic.Value // string
+}
+
+func fake(t *testing.T, h http.HandlerFunc) *upstream {
+	t.Helper()
+	u := &upstream{}
+	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		var m map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		u.body.Store(m)
+		u.auth.Store(r.Header.Get("Authorization"))
+		u.calls.Add(1)
+		h(w, r)
+	}))
+	t.Cleanup(u.Close)
+	return u
+}
+
+func status(code int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		io.WriteString(w, body)
+	}
+}
+
+type gateway struct {
+	*httptest.Server
+	reg *metrics.Registry
+	rt  *router.Router
+}
+
+// start runs a gateway with alias "x" pointing to the given upstreams in order.
+func start(t *testing.T, extra string, failover bool, ups ...*upstream) *gateway {
+	t.Helper()
+	t.Setenv("KEY_A", "secret-a")
+	var providers, targets strings.Builder
+	for i, u := range ups {
+		fmt.Fprintf(&providers, "  p%d: {base_url: %s/v1, api_key_env: KEY_A}\n", i, u.URL)
+		fmt.Fprintf(&targets, "      - {provider: p%d, model: real%d}\n", i, i)
+	}
+	y := fmt.Sprintf("providers:\n%saliases:\n  x:\n    failover: %v\n    targets:\n%s%s",
+		providers.String(), failover, targets.String(), extra)
+	cfg, err := config.Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &gateway{reg: metrics.New(), rt: router.New()}
+	p := New(g.rt, g.reg)
+	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.Chat(w, r, cfg)
+	}))
+	t.Cleanup(g.Close)
+	return g
+}
+
+func (g *gateway) post(t *testing.T, body string) (*http.Response, string) {
+	t.Helper()
+	res, err := http.Post(g.URL, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, string(b)
+}
+
+const (
+	req       = `{"model":"x","messages":[],"temperature":0.5}`
+	streamReq = `{"model":"x","messages":[],"stream":true}`
+)
+
+func TestRewritesRequestAndCountsTokens(t *testing.T) {
+	u := fake(t, status(200, okBody))
+	g := start(t, "", false, u)
+	res, body := g.post(t, req)
+	if res.StatusCode != 200 || body != okBody {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	sent := u.body.Load().(map[string]any)
+	if sent["model"] != "real0" || sent["temperature"] != 0.5 {
+		t.Errorf("sent = %v", sent)
+	}
+	if _, ok := sent["stream_options"]; ok {
+		t.Error("stream_options must not be added by default")
+	}
+	if u.auth.Load() != "Bearer secret-a" {
+		t.Errorf("auth = %v", u.auth.Load())
+	}
+	s := g.reg.Snapshot().Targets[0]
+	if s.Requests != 1 || s.PromptTokens != 3 || s.CompletionTokens != 5 {
+		t.Errorf("metrics = %+v", s)
+	}
+}
+
+func TestFailoverAndCooldownOn429(t *testing.T) {
+	first := fake(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(429)
+	})
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, first, second)
+
+	for range 2 {
+		if res, body := g.post(t, req); res.StatusCode != 200 {
+			t.Fatalf("%d %s", res.StatusCode, body)
+		}
+	}
+	if first.calls.Load() != 1 || second.calls.Load() != 2 {
+		t.Errorf("calls = %d, %d: the cooled target must be skipped", first.calls.Load(), second.calls.Load())
+	}
+	left := g.rt.Remaining(config.Target{Provider: "p0", Model: "real0"})
+	if left < 110*time.Second || left > 120*time.Second {
+		t.Errorf("Retry-After not honoured: %v", left)
+	}
+}
+
+func TestStreamingFailoverAndUsage(t *testing.T) {
+	first := fake(t, status(429, `{}`))
+	release := make(chan struct{})
+	second := fake(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[],\"usage\":null}\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+		io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9}}\n\ndata: [DONE]\n\n")
+	})
+	g := start(t, "", true, first, second)
+
+	res, err := http.Post(g.URL, "application/json", strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 || res.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("%d %v", res.StatusCode, res.Header)
+	}
+	br := bufio.NewReader(res.Body)
+	// The first chunk must arrive while the upstream is still blocked.
+	line, err := br.ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "data: ") {
+		t.Fatalf("first chunk: %q %v", line, err)
+	}
+	close(release)
+	rest, err := io.ReadAll(br)
+	if err != nil || !strings.HasSuffix(string(rest), "data: [DONE]\n\n") {
+		t.Fatalf("rest: %q %v", rest, err)
+	}
+	g.Close() // waits for the handler, which records after the stream ends
+	for _, s := range g.reg.Snapshot().Targets {
+		if s.Provider == "p1" && (s.PromptTokens != 7 || s.CompletionTokens != 9) {
+			t.Errorf("tokens = %+v", s)
+		}
+	}
+}
+
+func TestIncludeUsage(t *testing.T) {
+	u := fake(t, status(200, okBody))
+	t.Setenv("KEY_A", "k")
+	cfg, err := config.Parse([]byte("providers:\n  p: {base_url: " + u.URL + "/v1, include_usage: true}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New(router.New(), metrics.New())
+	call := func(body string) map[string]any {
+		r := httptest.NewRequest("POST", "/", strings.NewReader(body))
+		p.Chat(httptest.NewRecorder(), r, cfg)
+		return u.body.Load().(map[string]any)
+	}
+	if got := call(`{"model":"p/m","stream":true}`)["stream_options"]; fmt.Sprint(got) != "map[include_usage:true]" {
+		t.Errorf("stream_options = %v", got)
+	}
+	if got := call(`{"model":"p/m","stream":true,"stream_options":{"include_usage":false}}`)["stream_options"]; fmt.Sprint(got) != "map[include_usage:false]" {
+		t.Errorf("the client's stream_options must win: %v", got)
+	}
+	if _, ok := call(`{"model":"p/m"}`)["stream_options"]; ok {
+		t.Error("only streaming requests get stream_options")
+	}
+	if u.auth.Load() != "" {
+		t.Error("a provider without api_key_env gets no Authorization header")
+	}
+}
+
+func TestBadRequestIsReturnedAsIs(t *testing.T) {
+	first := fake(t, status(400, `{"error":"bad"}`))
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, first, second)
+	res, body := g.post(t, req)
+	if res.StatusCode != 400 || body != `{"error":"bad"}` || second.calls.Load() != 0 {
+		t.Errorf("%d %s", res.StatusCode, body)
+	}
+}
+
+func TestAllTargetsFailed(t *testing.T) {
+	cases := []struct {
+		name     string
+		failover bool
+		codes    []int
+		want     int
+	}{
+		{"all rate limited", true, []int{429, 429}, 429},
+		{"single attempt without failover", false, []int{429, 200}, 429},
+		{"mixed", true, []int{429, 500}, 502},
+		{"auth is not forwarded", true, []int{401, 404}, 502},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var ups []*upstream
+			for _, c := range tc.codes {
+				ups = append(ups, fake(t, status(c, `{"account":"private"}`)))
+			}
+			g := start(t, "", tc.failover, ups...)
+			res, body := g.post(t, req)
+			if res.StatusCode != tc.want {
+				t.Fatalf("%d %s", res.StatusCode, body)
+			}
+			if !strings.Contains(body, "p0/real0") || strings.Contains(body, "private") {
+				t.Errorf("body = %s", body)
+			}
+			if tc.want == 429 && res.Header.Get("Retry-After") == "" {
+				t.Error("missing Retry-After")
+			}
+			if !tc.failover && ups[1].calls.Load() != 0 {
+				t.Error("no failover expected")
+			}
+		})
+	}
+}
+
+func TestHeaderTimeout(t *testing.T) {
+	block := make(chan struct{})
+	slow := fake(t, func(w http.ResponseWriter, r *http.Request) { <-block })
+	t.Cleanup(func() { close(block) })
+	g := start(t, "timeouts: {header: 50ms, stream_header: 50ms}\n", false, slow)
+	for _, body := range []string{req, streamReq} {
+		if res, b := g.post(t, body); res.StatusCode != 504 {
+			t.Errorf("%d %s", res.StatusCode, b)
+		}
+	}
+}
+
+// The header timeout must not cut a response that has already started.
+func TestSlowStreamIsNotCut(t *testing.T) {
+	u := fake(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		time.Sleep(150 * time.Millisecond)
+		io.WriteString(w, "data: [DONE]\n\n")
+	})
+	g := start(t, "timeouts: {stream_header: 50ms}\n", false, u)
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != "data: [DONE]\n\n" {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+}
+
+// die sends the headers, optionally some data, then breaks the connection.
+func die(data string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		io.WriteString(w, data)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func TestFailoverBeforeFirstByte(t *testing.T) {
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, fake(t, die("")), second)
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != okBody {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+}
+
+func TestNoFailoverAfterFirstByte(t *testing.T) {
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, fake(t, die("data: a\n\n")), second)
+	res, err := http.Post(g.URL, "application/json", strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if _, err := io.ReadAll(res.Body); err == nil {
+		t.Error("the client must see that the stream was truncated")
+	}
+	if second.calls.Load() != 0 {
+		t.Error("no failover once bytes were forwarded")
+	}
+}
+
+func TestClientDisconnectDoesNotPenaliseTarget(t *testing.T) {
+	started := make(chan struct{})
+	u := fake(t, func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	})
+	g := start(t, "", true, u)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-started; cancel() }()
+	r, _ := http.NewRequestWithContext(ctx, "POST", g.URL, strings.NewReader(req))
+	if _, err := http.DefaultClient.Do(r); err == nil {
+		t.Fatal("expected cancellation")
+	}
+	g.Close()
+	if g.rt.Remaining(config.Target{Provider: "p0", Model: "real0"}) != 0 {
+		t.Error("a client leaving must not cool the target down")
+	}
+}
+
+func TestMissingKeyFailsOver(t *testing.T) {
+	second := fake(t, status(200, okBody))
+	first := fake(t, status(200, okBody))
+	t.Setenv("ABSENT_KEY", "")
+	cfg, err := config.Parse([]byte(fmt.Sprintf(`
+providers:
+  a: {base_url: %s/v1, api_key_env: ABSENT_KEY}
+  b: {base_url: %s/v1}
+aliases:
+  x: {failover: true, targets: [{provider: a, model: m}, {provider: b, model: m}]}
+`, first.URL, second.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := metrics.New()
+	rec := httptest.NewRecorder()
+	New(router.New(), reg).Chat(rec, httptest.NewRequest("POST", "/", strings.NewReader(req)), cfg)
+	if rec.Code != 200 || first.calls.Load() != 0 {
+		t.Errorf("%d", rec.Code)
+	}
+	if got := reg.Snapshot().Targets[0].Errors; got != 1 {
+		t.Errorf("errors = %d", got)
+	}
+}
+
+func TestInvalidRequests(t *testing.T) {
+	g := start(t, "", false, fake(t, status(200, okBody)))
+	for body, want := range map[string]int{
+		"not json": 400, "null": 400, `{}`: 400, `{"model":1}`: 400, `{"model":"nope"}`: 404,
+	} {
+		if res, b := g.post(t, body); res.StatusCode != want {
+			t.Errorf("%s -> %d %s", body, res.StatusCode, b)
+		}
+	}
+}
