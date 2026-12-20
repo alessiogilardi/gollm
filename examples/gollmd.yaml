@@ -58,6 +58,17 @@ aliases:
       - {provider: groq, model: openai/gpt-oss-20b}
       - {provider: gemini, model: gemini-3.5-flash-lite}
 
+  # An alias can have the name of a real model. Gemini's free quota is used
+  # first; on a 429 (quota over) the request goes to OpenRouter, which is paid.
+  # DOUBT: the OpenRouter name was in its public model list on 2026-12-20, but its
+  # price was not checked. Without credit OpenRouter answers 402, which does not
+  # trigger a failover.
+  gemini-3.5-flash-lite:
+    failover: true
+    targets:
+      - {provider: gemini, model: gemini-3.5-flash-lite}
+      - {provider: openrouter, model: google/gemini-3.5-flash-lite}
+
   # No automatic switching: only the first target is used. To change provider,
   # reorder the list and send SIGHUP.
   manual:
