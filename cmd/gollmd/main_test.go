@@ -71,12 +71,14 @@ func TestExitCodes(t *testing.T) {
 		want int
 		args []string
 	}{
-		"no config":      {2, nil},
-		"unknown flag":   {2, []string{"--nope"}},
-		"missing file":   {2, []string{"--config", "/does/not/exist"}},
-		"invalid config": {2, []string{"--config", configFile(t, "nope: 1\n")}},
-		"help":           {0, []string{"--help"}},
-		"port in use":    {1, []string{"--config", good, "--listen", busy.Addr().String()}},
+		"no config":        {2, nil},
+		"unknown flag":     {2, []string{"--nope"}},
+		"missing file":     {2, []string{"--config", "/does/not/exist"}},
+		"invalid config":   {2, []string{"--config", configFile(t, "nope: 1\n")}},
+		"missing env file": {2, []string{"--config", good, "--env-file", "/does/not/exist"}},
+		"invalid env file": {2, []string{"--config", good, "--env-file", configFile(t, "not a pair\n")}},
+		"help":             {0, []string{"--help"}},
+		"port in use":      {1, []string{"--config", good, "--listen", busy.Addr().String()}},
 	} {
 		if got := exitCode(t, tc.args...); got != tc.want {
 			t.Errorf("%s: exit %d, want %d", name, got, tc.want)
@@ -159,5 +161,44 @@ func TestReadyReloadAndGracefulShutdown(t *testing.T) {
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Errorf("exit: %v", err)
+	}
+}
+
+// Keys can come from a file: the gateway key here is set only there.
+func TestEnvFile(t *testing.T) {
+	cfg := configFile(t, "server: {api_key_env: ENVFILE_GATEWAY_KEY}\n")
+	env := configFile(t, "# keys\nENVFILE_GATEWAY_KEY=\"from-file\"\n")
+
+	cmd := exec.Command(binary, "--config", cfg, "--env-file", env, "--listen", "127.0.0.1:0")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ready struct{ Address string }
+	if err := json.Unmarshal([]byte(line), &ready); err != nil {
+		t.Fatal(err)
+	}
+
+	for key, want := range map[string]int{"": 401, "wrong": 401, "from-file": 200} {
+		req, _ := http.NewRequest("GET", "http://"+ready.Address+"/v1/models", nil)
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Errorf("key %q: %d, want %d", key, res.StatusCode, want)
+		}
 	}
 }

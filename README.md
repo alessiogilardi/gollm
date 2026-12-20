@@ -24,6 +24,20 @@ export GROQ_API_KEY=... GEMINI_API_KEY=... OPENROUTER_API_KEY=...
 
 Se una chiave manca, il gateway parte lo stesso e lo segnala nei log.
 
+### Chiavi da un file (`--env-file`)
+
+Go non legge `.env` da solo. Per questo `gollmd` ha il flag `--env-file`:
+
+```sh
+cp deploy/gollmd.env.example .env      # compila i valori; .env è in .gitignore
+./dist/gollmd --config examples/gollmd.yaml --env-file .env
+```
+
+Formato: una riga `CHIAVE=valore`, `#` per i commenti, `export` facoltativo, valori anche tra
+apici (senza espansioni). Le variabili **già presenti nell'ambiente vincono** su quelle del file.
+Il file si legge solo all'avvio: una chiave cambiata richiede il riavvio, non basta `SIGHUP`.
+Un file mancante o con una riga errata dà exit code 2; l'errore indica la riga, mai il contenuto.
+
 ## Uso con l'SDK OpenAI
 
 Cambia solo `base_url`:
@@ -152,7 +166,7 @@ gollmd --config config.yaml --listen 127.0.0.1:0    # porta 0 = una porta libera
 |---|---|
 | `0` | Chiusura normale (anche se dopo 30 s ha dovuto interrompere delle richieste) |
 | `1` | Errore di esecuzione, per esempio porta occupata |
-| `2` | Flag o configurazione non validi |
+| `2` | Flag, file `--env-file` o configurazione non validi |
 
 Su Windows i segnali Unix non esistono: `SIGHUP` non è utilizzabile e la chiusura con
 `terminate()` non è graceful.
@@ -205,6 +219,7 @@ make check    # gofmt, go vet, go test -race
 
 ```
 cmd/gollmd/        avvio, flag, riga "ready", segnali
+internal/envfile/  lettura dei file .env
 internal/config/   lettura YAML, validazione, default
 internal/router/   alias, strategie, cooldown
 internal/proxy/    chiamate ai provider, failover, streaming

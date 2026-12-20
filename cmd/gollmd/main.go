@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alessiogilardi/gollm/internal/envfile"
 	"github.com/alessiogilardi/gollm/internal/server"
 )
 
@@ -43,6 +44,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("gollmd", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	path := flags.String("config", os.Getenv("GOLLM_CONFIG"), "configuration file (or GOLLM_CONFIG)")
+	envFile := flags.String("env-file", "", "file with KEY=value lines, for the API keys (the real environment wins)")
 	listen := flags.String("listen", "127.0.0.1:8080", "listen address; port 0 picks a free one")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -53,6 +55,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *path == "" {
 		log.Error("no configuration: use --config or set GOLLM_CONFIG")
 		return exitConfig
+	}
+	// Before the configuration: keys must be there when it is checked.
+	if *envFile != "" {
+		if err := envfile.Load(*envFile); err != nil {
+			log.Error("cannot read the env file", "error", err)
+			return exitConfig
+		}
 	}
 	srv, err := server.New(*path)
 	if err != nil {
