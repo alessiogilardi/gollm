@@ -33,12 +33,23 @@ jobs:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
 
-      # Release exactly the commit that passed CI, even if main moved meanwhile.
-      - name: Pin the branch to the tested commit
-        run: git reset --hard ${{ github.sha }}
+      # Release only the commit that passed CI. If main moved on meanwhile, the run queued for the
+      # newer push tests and releases it, together with this commit.
+      - name: Check that the tested commit is still the tip of main
+        id: tip
+        env:
+          TESTED: ${{ github.sha }}
+        run: |
+          if [ "$(git rev-parse HEAD)" = "$TESTED" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main moved past $TESTED: the newer run will release it"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Release
         id: release
+        if: steps.tip.outputs.current == 'true'
         uses: python-semantic-release/python-semantic-release@b700dbeb1f431a0fcc30a79f3f0869407fe07278 # v10.7.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
