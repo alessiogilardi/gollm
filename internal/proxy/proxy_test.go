@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -372,6 +373,24 @@ func TestInvalidRequests(t *testing.T) {
 	} {
 		if res, b := g.post(t, body); res.StatusCode != want {
 			t.Errorf("%s -> %d %s", body, res.StatusCode, b)
+		}
+	}
+}
+
+func TestHeaderFailure(t *testing.T) {
+	for _, c := range []struct {
+		stopped     bool
+		err, cause  error
+		wantTimeout bool
+	}{
+		{false, nil, nil, true}, // timer fired, response arrived, cancel not run yet
+		{false, nil, errHeaderTimeout, true},
+		{false, errors.New("x"), errHeaderTimeout, true},
+		{true, errors.New("refused"), nil, false},
+	} {
+		reason, timeout := headerFailure(c.stopped, c.err, c.cause)
+		if timeout != c.wantTimeout || reason == "" {
+			t.Errorf("%+v -> %q %v", c, reason, timeout)
 		}
 	}
 }

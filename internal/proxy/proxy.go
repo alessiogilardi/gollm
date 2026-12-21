@@ -186,15 +186,12 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		}
 		res, err = p.client.Do(out)
 	}
-	if !timer.Stop() || err != nil {
+	stopped := timer.Stop()
+	if !stopped || err != nil {
 		if res != nil {
 			res.Body.Close()
 		}
-		if errors.Is(context.Cause(ctx), errHeaderTimeout) {
-			fail.reason, fail.timeout = errHeaderTimeout.Error(), true
-		} else {
-			fail.reason = "network error: " + err.Error()
-		}
+		fail.reason, fail.timeout = headerFailure(stopped, err, context.Cause(ctx))
 		cancel(nil)
 		return nil, fail
 	}
@@ -224,6 +221,19 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	}
 	result.first, result.eof = buf[:n], errors.Is(err, io.EOF)
 	return result, nil
+}
+
+// headerFailure classifies a failure of the wait for the headers. The timer
+// may fire after the response has arrived but before it is stopped: then
+// stopped is false and the attempt is a timeout even though err is nil.
+func headerFailure(stopped bool, err error, cause error) (reason string, timeout bool) {
+	if !stopped || errors.Is(cause, errHeaderTimeout) {
+		return errHeaderTimeout.Error(), true
+	}
+	if err == nil {
+		return "network error: unknown", false
+	}
+	return "network error: " + err.Error(), false
 }
 
 // buildBody sets the real model name and, if asked, stream_options.
