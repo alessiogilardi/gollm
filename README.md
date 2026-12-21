@@ -246,8 +246,11 @@ Un push su `main` avvia il rilascio (`.github/workflows/release.yml`), con
 Il rilascio crea il commit `🔧 Release vX.Y.Z`, che aggiorna solo `CHANGELOG.md`, e il tag
 `vX.Y.Z`. Poi compila con `make dist` il codice del tag e allega alla
 [release su GitHub](https://github.com/alessiogilardi/gollm/releases) i binari e il file
-`SHA256SUMS`. Il binario riporta la versione del tag nella riga `ready`. Per verificare i file
-scaricati:
+`SHA256SUMS` (`.github/workflows/release-assets.yml`). Il binario riporta la versione del tag
+nella riga `ready`. Se la compilazione o il caricamento falliscono, la versione esiste già senza
+binari: si ripara con "Re-run failed jobs" sull'esecuzione fallita, oppure avviando a mano il
+workflow "Release assets" con il tag; i file già caricati vengono sostituiti. Per verificare i
+file scaricati:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
