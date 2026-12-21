@@ -610,7 +610,9 @@ func TestIdleKeepsRegularStream(t *testing.T) {
 			flush()
 		}
 	}))
-	g := start(t, shortIdle, false, u)
+	// A wide margin over the gap, for busy machines; the whole stream still
+	// lasts longer than the limit, so the timer must restart at each read.
+	g := start(t, "timeouts: {idle: 200ms}\n", false, u)
 	res, body := g.post(t, streamReq)
 	if res.StatusCode != 200 || body != strings.Repeat(event, 15) {
 		t.Errorf("%d %q", res.StatusCode, body)
@@ -621,41 +623,42 @@ func TestIdleKeepsRegularStream(t *testing.T) {
 	}
 }
 
+// slowWriter delays every write, like a client that drains slowly. Unlike a
+// real slow client, it does not depend on the size of the socket buffers.
+type slowWriter struct {
+	http.ResponseWriter
+	delay time.Duration
+}
+
+func (w slowWriter) Write(b []byte) (int, error) {
+	time.Sleep(w.delay)
+	return w.ResponseWriter.Write(b)
+}
+
+func (w slowWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 // The time spent writing to a slow client is not silence of the provider.
 func TestIdleIgnoresSlowClient(t *testing.T) {
-	block := "data: " + strings.Repeat("a", 8<<10-8) + "\n\n"
-	const blocks = 200
-	u := fake(t, sse(func(w io.Writer, _ func(), _ *http.Request) {
-		for range blocks {
-			if _, err := io.WriteString(w, block); err != nil {
-				return
-			}
-		}
-	}))
+	// Several times the read buffer, so that there are reads after slow writes.
+	want := strings.Repeat("data: "+strings.Repeat("a", 8<<10-8)+"\n\n", 10)
+	u := fake(t, sse(func(w io.Writer, _ func(), _ *http.Request) { io.WriteString(w, want) }))
 	g := start(t, shortIdle, false, u)
-	res, err := http.Post(g.URL, "application/json", strings.NewReader(streamReq))
+	h := g.Config.Handler
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(slowWriter{ResponseWriter: w, delay: 100 * time.Millisecond}, r)
+	}))
+	defer slow.Close()
+
+	res, err := http.Post(slow.URL, "application/json", strings.NewReader(streamReq))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
-	br := bufio.NewReaderSize(res.Body, 16)
-	buf := make([]byte, len(block))
-	total := 0
-	for {
-		n, err := io.ReadFull(br, buf)
-		total += n
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("after %d bytes: %v", total, err)
-		}
-		time.Sleep(5 * time.Millisecond)
+	body, err := io.ReadAll(res.Body)
+	if err != nil || string(body) != want {
+		t.Errorf("%d bytes, want %d: %v", len(body), len(want), err)
 	}
-	if want := blocks * len(block); total != want {
-		t.Errorf("%d bytes, want %d", total, want)
-	}
-	g.Close()
+	slow.Close() // waits for the handler, which records after the stream ends
 	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
 		t.Errorf("error = %q", got)
 	}
