@@ -217,6 +217,49 @@ Il [piano di miglioramento](docs/obiettivi.md) descrive gli obiettivi di prestaz
 
 ```sh
 make check    # gofmt, go vet, go test -race
+make hooks    # installa gli hook di git (serve uv)
+```
+
+Gli hook usano [prek](https://github.com/j178/prek) con `.pre-commit-config.yaml` e applicano
+in locale le stesse regole della CI:
+
+- a ogni commit: spazi finali, fine dei file, sintassi YAML, `gofmt` e `go vet`;
+- sul messaggio: deve iniziare con un gitmoji e non può contenere `Co-authored-by`;
+- prima del push: `make check`.
+
+La CI (`.github/workflows/ci.yml`) esegue `make check` e `make dist` su ogni pull request e
+su ogni push.
+
+### Rilasci
+
+Un push su `main` avvia il rilascio (`.github/workflows/release.yml`), con
+[python-semantic-release](https://python-semantic-release.readthedocs.io/) configurato in
+`releaserc.toml`. I gitmoji dei commit dall'ultimo tag decidono se esce una versione, e quale:
+
+| Gitmoji | Versione |
+|---|---|
+| 💥 | major (minor finché la versione è sotto 1.0.0) |
+| ✨ | minor |
+| 🐛 🚑️ 🩹 ⚡️ 🔒️ 📦 🔥 ⏪️ | patch |
+| gli altri (📝 🔧 👷 ♻️ ✅ …) | nessuna |
+
+Il rilascio crea il commit `🔧 Release vX.Y.Z`, che aggiorna solo `CHANGELOG.md`, e il tag
+`vX.Y.Z`. Poi compila con `make dist` il codice del tag e allega alla
+[release su GitHub](https://github.com/alessiogilardi/gollm/releases) i binari e il file
+`SHA256SUMS` (`.github/workflows/release-assets.yml`). Il binario riporta la versione del tag
+nella riga `ready`. Se la compilazione o il caricamento falliscono, la versione esiste già senza
+binari: si ripara avviando a mano il workflow "Release assets" con il tag, che sostituisce i
+file già caricati. Meglio non rilanciare l'esecuzione di "Release" fallita: entra nella coda dei
+rilasci e può prendere il posto di un push più recente. Per verificare i file scaricati:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+La prossima versione, senza rilasciare nulla:
+
+```sh
+uvx --from python-semantic-release==10.7.0 semantic-release -c releaserc.toml --noop version --print
 ```
 
 ```

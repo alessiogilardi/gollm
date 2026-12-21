@@ -1,0 +1,3 @@
+{%- from ".sections.md.j2" import sections with context -%}
+## v{{ release.version }} ({{ release.tagged_date.strftime("%Y-%m-%d") }})
+{{- sections(release) }}

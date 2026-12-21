@@ -1,0 +1,18 @@
+# Keeps the GitHub Actions (pinned to a commit SHA, with the version in a comment) and the
+# Go modules up to date. The prefix is the gitmoji that decides the next version:
+# Go modules release a patch (📦), the actions do not release anything (🔧).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "🔧"
+
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "📦"

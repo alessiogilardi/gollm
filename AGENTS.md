@@ -27,5 +27,12 @@ Before working on performance or on a new feature, read `docs/obiettivi.md`: the
 - Tests use local fake upstreams. `examples/smoke.py` calls the real providers and spends quota:
   run it only when asked.
 - `.env` holds real keys: leave it unread. `example.env` shows its shape.
-- Code, comments and commit messages are in English; `README.md`, `docs/` and the dashboard text are
-  in Italian. Update `README.md` in the same change as the behaviour it describes.
+- Code, comments and commit messages are in English, and each commit message starts with a gitmoji
+  (the `commit-msg` hook checks it); `README.md`, `docs/` and the dashboard text are in Italian.
+  Update `README.md` in the same change as the behaviour it describes.
+- `make hooks` installs the git hooks: gofmt and vet on commit, `make check` before push.
+- A push to `main` runs the release: the gitmoji of each commit since the last tag decides whether
+  a version comes out, and which one (`releaserc.toml`). Tags `v*` and `CHANGELOG.md` belong to
+  the release: leave them to it. Before the user pushes `main`, tell them the version
+  `uvx --from python-semantic-release==10.7.0 semantic-release -c releaserc.toml --noop version --print`
+  prints (it may print that nothing will be released).

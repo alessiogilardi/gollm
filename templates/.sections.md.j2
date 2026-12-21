@@ -1,0 +1,36 @@
+{#- Changelog sections, by leading gitmoji (compared without U+FE0F).
+    Commits whose emoji is not listed here are left out. -#}
+{%- set SECTIONS = [
+    ("Breaking Changes", ["💥"]),
+    ("Features", ["✨"]),
+    ("Bug Fixes", ["🐛", "🚑", "🩹"]),
+    ("Security", ["🔒"]),
+    ("Performance", ["⚡"]),
+    ("Dependencies", ["📦"]),
+    ("Removals", ["🔥"]),
+    ("Reverts", ["⏪"]),
+] -%}
+
+{%- macro sections(release) -%}
+{%- for title, emojis in SECTIONS -%}
+{%- set lines = [] -%}
+{%- for type, commits in release["elements"] | dictsort -%}
+{%- if type.replace("️", "") in emojis -%}
+{%- for commit in commits -%}
+{%- set pr = " (" ~ commit.linked_merge_request ~ ")" if commit.linked_merge_request else "" -%}
+{%- set link = "[`" ~ commit.short_hash ~ "`](" ~ (commit.hexsha | commit_hash_url) ~ ")" -%}
+{%- set _ = lines.append("- " ~ commit.descriptions[0] ~ pr ~ " (" ~ link ~ ")") -%}
+{%- for detail in commit.breaking_descriptions -%}
+{%- set _ = lines.append("  " ~ detail.replace("\n", " ")) -%}
+{%- endfor -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if lines %}
+
+### {{ title }}
+
+{{ lines | join("\n") }}
+{%- endif -%}
+{%- endfor -%}
+{%- endmacro -%}

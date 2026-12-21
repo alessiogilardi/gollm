@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Queue whole runs in push order. GitHub keeps one pending run per group, so a newer push replaces
+# an older pending one, and its release also covers the older commits. A job-level group would
+# queue in the order CI finishes, and a stale commit could displace the newest one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # release commit, tag and GitHub Release
+    outputs:
+      released: ${{ steps.release.outputs.released }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Check out the release branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      # Release only the commit that passed CI. If main moved on meanwhile, the run queued for the
+      # newer push tests and releases it, together with this commit.
+      - name: Check that the tested commit is still the tip of main
+        id: tip
+        env:
+          TESTED: ${{ github.sha }}
+        run: |
+          if [ "$(git rev-parse HEAD)" = "$TESTED" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main moved past $TESTED: the newer run will release it"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Release
+        id: release
+        if: steps.tip.outputs.current == 'true'
+        uses: python-semantic-release/python-semantic-release@b700dbeb1f431a0fcc30a79f3f0869407fe07278 # v10.7.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          git_committer_name: github-actions
+          git_committer_email: actions@users.noreply.github.com
+          config_file: releaserc.toml
+
+  # Repair a failed upload by dispatching "Release assets" by hand: a rerun of this workflow
+  # joins the release queue and can displace a newer pending push.
+  assets:
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    permissions:
+      contents: write # upload to the GitHub Release
+    uses: ./.github/workflows/release-assets.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}

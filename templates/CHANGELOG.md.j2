@@ -1,0 +1,11 @@
+{%- from ".sections.md.j2" import sections with context -%}
+# CHANGELOG
+{%- for version, release in ctx.history.released.items() %}
+{%- set body = sections(release) | string %}
+{#- Releases with nothing to list, such as the v0.0.0 baseline tag, get no heading. #}
+{%- if body %}
+
+## v{{ version }} ({{ release.tagged_date.strftime("%Y-%m-%d") }})
+{{- body }}
+{%- endif %}
+{%- endfor %}
