@@ -32,6 +32,7 @@ const (
 var (
 	errHeaderTimeout    = errors.New("timeout waiting for response headers")
 	errFirstDataTimeout = errors.New("timeout waiting for the first data")
+	errIdleTimeout      = errors.New("idle timeout")
 )
 
 // Proxy forwards requests. It is safe for concurrent use.
@@ -139,6 +140,7 @@ type response struct {
 	*http.Response
 	first  []byte
 	eof    bool // the body ended with the first chunk
+	ctx    context.Context
 	cancel context.CancelCauseFunc
 }
 
@@ -204,7 +206,7 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		return nil, fail
 	}
 
-	result := &response{Response: res, cancel: cancel}
+	result := &response{Response: res, ctx: ctx, cancel: cancel}
 	if retriable(res.StatusCode) {
 		fail.status, fail.reason = res.StatusCode, strconv.Itoa(res.StatusCode)
 		fail.retryAfter = retryAfter(res.Header.Get("Retry-After"))
@@ -327,6 +329,15 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	chunk, eof := res.first, res.eof
 	buf := make([]byte, bufferSize)
 	var upstreamErr error
+	// The idle timer runs only during the reads: the time spent writing to a
+	// slow client must not look like silence of the provider.
+	idle := cfg.Timeouts.Idle
+	var timer *time.Timer
+	if idle > 0 {
+		timer = time.AfterFunc(idle, func() { res.cancel(errIdleTimeout) })
+		timer.Stop()
+		defer timer.Stop()
+	}
 	for {
 		if len(chunk) > 0 {
 			tail.add(chunk)
@@ -341,7 +352,13 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		if eof {
 			break
 		}
+		if timer != nil {
+			timer.Reset(idle)
+		}
 		n, err := res.Body.Read(buf)
+		if timer != nil {
+			timer.Stop()
+		}
 		chunk = buf[:n]
 		if errors.Is(err, io.EOF) {
 			eof = true
@@ -356,6 +373,9 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	attempt.Latency = time.Since(attempt.Time)
 	if upstreamErr != nil && r.Context().Err() == nil {
 		attempt.Error = "stream interrupted"
+		if errors.Is(context.Cause(res.ctx), errIdleTimeout) {
+			attempt.Error = errIdleTimeout.Error()
+		}
 		p.cooldown(cfg, target, &failure{})
 		p.metrics.Record(attempt)
 		slog.Warn("upstream stream interrupted", "provider", target.Provider, "model", target.Model, "error", upstreamErr)

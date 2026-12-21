@@ -566,3 +566,97 @@ func TestNonRetriableStatusIsForwarded(t *testing.T) {
 		}
 	}
 }
+
+const shortIdle = "timeouts: {idle: 50ms}\n"
+
+func TestIdleTimeoutCutsSilentStream(t *testing.T) {
+	u := fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, "data: a\n\n")
+		flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	g := start(t, shortIdle, false, u)
+	client := &http.Client{Timeout: 3 * time.Second}
+	res, err := client.Post(g.URL, "application/json", strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if _, err := io.ReadAll(res.Body); err == nil {
+		t.Error("the client must see that the stream was truncated")
+	}
+	g.Close()
+	if got := g.reg.Snapshot().Recent[0].Error; got != "idle timeout" {
+		t.Errorf("error = %q, want %q", got, "idle timeout")
+	}
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("an idle stream must cool the target down")
+	}
+}
+
+func TestIdleKeepsRegularStream(t *testing.T) {
+	const event = "data: a\n\n"
+	u := fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		for range 15 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			io.WriteString(w, event)
+			flush()
+		}
+	}))
+	g := start(t, shortIdle, false, u)
+	res, body := g.post(t, streamReq)
+	if res.StatusCode != 200 || body != strings.Repeat(event, 15) {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+	g.Close()
+	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
+		t.Errorf("error = %q", got)
+	}
+}
+
+// The time spent writing to a slow client is not silence of the provider.
+func TestIdleIgnoresSlowClient(t *testing.T) {
+	block := "data: " + strings.Repeat("a", 8<<10-8) + "\n\n"
+	const blocks = 200
+	u := fake(t, sse(func(w io.Writer, _ func(), _ *http.Request) {
+		for range blocks {
+			if _, err := io.WriteString(w, block); err != nil {
+				return
+			}
+		}
+	}))
+	g := start(t, shortIdle, false, u)
+	res, err := http.Post(g.URL, "application/json", strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	br := bufio.NewReaderSize(res.Body, 16)
+	buf := make([]byte, len(block))
+	total := 0
+	for {
+		n, err := io.ReadFull(br, buf)
+		total += n
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("after %d bytes: %v", total, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if want := blocks * len(block); total != want {
+		t.Errorf("%d bytes, want %d", total, want)
+	}
+	g.Close()
+	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
+		t.Errorf("error = %q", got)
+	}
+}
