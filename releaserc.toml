@@ -13,6 +13,9 @@ match = "^main$"
 # Emoji and levels come from the commit-moji skill. Where an emoji has the invisible
 # variation selector U+FE0F, both forms are listed.
 [semantic_release.commit_parser_options]
+# Only the subject counts: a body paragraph that starts with an emoji is not another commit.
+# Branches merge with --no-ff, so their own commits are still parsed one by one.
+parse_squash_commits = false
 major_tags = ["💥"]
 minor_tags = ["✨"]
 patch_tags = ["🐛", "🚑️", "🚑", "🩹", "⚡️", "⚡", "🔒️", "🔒", "📦", "🔥", "⏪️", "⏪"]
