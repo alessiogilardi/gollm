@@ -1,0 +1,51 @@
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit, pre-push]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        # gofmt owns Go files; raw strings in tests keep trailing spaces on purpose.
+        exclude: \.go$
+      - id: end-of-file-fixer
+      - id: check-yaml
+
+  - repo: local
+    hooks:
+      - id: gofmt
+        name: gofmt
+        # gofmt -l exits 0 even when it lists unformatted files.
+        entry: bash -c 'test -z "$(gofmt -l .)"'
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+      - id: go-vet
+        name: go vet
+        entry: go vet ./...
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+      - id: make-check
+        name: make check
+        entry: make check
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+      - id: no-coauthored-by
+        name: no Co-authored-by trailer
+        entry: '(?i)^\s*co-authored-by:'
+        language: pygrep
+        always_run: true
+        stages: [commit-msg]
+      - id: gitmoji
+        name: commit message starts with a gitmoji
+        # The emoji decides the next version: without one the commit never reaches the changelog.
+        entry: '\A(💥|✨|🐛|🚑|🚑️|🩹|⚡|⚡️|🔒|🔒️|📦|🔥|⏪|⏪️|♻|♻️|🚚|🏗|🏗️|🏷|🏷️|📝|✅|🔧|👷|💄|💡|🌱|🎉|🔀|Merge |Revert )'
+        language: pygrep
+        args: [--negate, --multiline]
+        always_run: true
+        stages: [commit-msg]

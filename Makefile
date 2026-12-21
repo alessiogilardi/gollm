@@ -5,7 +5,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 BUILD   := CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)"
 PKG     := ./cmd/gollmd
 
-.PHONY: build test check dist
+.PHONY: build test check dist hooks
 
 build:
 	$(BUILD) -o dist/$(BINARY) $(PKG)
@@ -24,3 +24,6 @@ dist:
 	GOOS=linux GOARCH=amd64 $(BUILD) -o dist/$(BINARY)-linux-amd64 $(PKG)
 	GOOS=darwin GOARCH=arm64 $(BUILD) -o dist/$(BINARY)-darwin-arm64 $(PKG)
 	GOOS=windows GOARCH=amd64 $(BUILD) -o dist/$(BINARY)-windows-amd64.exe $(PKG)
+
+hooks:
+	uvx prek install
