@@ -213,6 +213,8 @@ GOOS=linux GOARCH=arm64 go build -o dist/memtest ./tools/memtest   # poi copialo
 
 ## Sviluppo
 
+Il [piano di miglioramento](docs/obiettivi.md) descrive gli obiettivi di prestazioni e funzionalità, le priorità e le prove di accettazione.
+
 ```sh
 make check    # gofmt, go vet, go test -race
 ```
