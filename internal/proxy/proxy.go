@@ -22,9 +22,17 @@ import (
 	"github.com/alessiogilardi/gollm/internal/router"
 )
 
-const bufferSize = 8 << 10
+const (
+	bufferSize = 8 << 10
+	// maxHeldBytes bounds what is held back while a stream has sent only
+	// comments and blank lines.
+	maxHeldBytes = 64 << 10
+)
 
-var errHeaderTimeout = errors.New("timeout waiting for response headers")
+var (
+	errHeaderTimeout    = errors.New("timeout waiting for response headers")
+	errFirstDataTimeout = errors.New("timeout waiting for the first data")
+)
 
 // Proxy forwards requests. It is safe for concurrent use.
 type Proxy struct {
@@ -126,7 +134,7 @@ type failure struct {
 	retryAfter time.Duration // from the Retry-After header, 0 if absent
 }
 
-// response is a usable upstream response, whose first chunk is already read.
+// response is a usable upstream response, whose first data is already read.
 type response struct {
 	*http.Response
 	first  []byte
@@ -168,8 +176,8 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		return nil, fail
 	}
 
-	// The timer covers only the wait for the headers: it is stopped as soon as
-	// they arrive, so the body can then take as long as it needs.
+	// This timer covers only the wait for the headers: it is stopped as soon as
+	// they arrive. The wait for the first data has its own, below.
 	timeout := cfg.Timeouts.Header
 	if req.stream {
 		timeout = cfg.Timeouts.StreamHeader
@@ -207,20 +215,64 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		return nil, fail
 	}
 
-	// Read the first chunk before anything is sent to the client: if the
-	// connection breaks here, the next target can still be tried.
+	// Read up to the first data before anything is sent to the client: if the
+	// provider breaks or stays silent here, the next target can still be tried.
+	// In a stream, comments and blank lines are not data: they are held back.
+	// The rule follows the type of the response, not what the client asked, and
+	// an error status goes back to the client from its first byte.
+	ok := res.StatusCode/100 == 2
+	events := ok && isSSE(res.Header)
+	timer = time.AfterFunc(cfg.Timeouts.FirstData, func() { cancel(errFirstDataTimeout) })
 	buf := make([]byte, bufferSize)
-	n := 0
-	for n == 0 && err == nil {
-		n, err = res.Body.Read(buf)
+	n, line, found := 0, 0, false // line: start of the last incomplete line
+	for {
+		var m int
+		m, err = res.Body.Read(buf[n:])
+		n += m
+		if events {
+			found = hasData(buf[line:n])
+			line += bytes.LastIndexByte(buf[line:n], '\n') + 1
+		} else {
+			found = n > 0
+		}
+		if found || err != nil || n > maxHeldBytes {
+			break
+		}
+		if n == len(buf) {
+			buf = append(buf, make([]byte, min(n, maxHeldBytes+bufferSize-n))...)
+		}
 	}
-	if n == 0 && !errors.Is(err, io.EOF) {
-		result.close()
+
+	switch {
+	case !timer.Stop():
+		// As for the headers: once the timer has fired the request is
+		// cancelled, even if some data arrived in the meantime.
+		fail.reason, fail.timeout = errFirstDataTimeout.Error(), true
+	case found:
+	case err == nil:
+		fail.reason = "no data before limit"
+	case !errors.Is(err, io.EOF):
 		fail.reason = "connection lost before the first byte: " + err.Error()
+	case ok:
+		// The status keeps the target out of the cooldown.
+		fail.status, fail.reason = res.StatusCode, "no data before end"
+	}
+	if fail.reason != "" {
+		result.close()
 		return nil, fail
 	}
 	result.first, result.eof = buf[:n], errors.Is(err, io.EOF)
 	return result, nil
+}
+
+func isSSE(h http.Header) bool {
+	return strings.HasPrefix(h.Get("Content-Type"), "text/event-stream")
+}
+
+// hasData reports whether b, which starts at the beginning of a line, has a
+// "data:" line. The line does not need to be complete.
+func hasData(b []byte) bool {
+	return bytes.HasPrefix(b, []byte("data:")) || bytes.Contains(b, []byte("\ndata:"))
 }
 
 // headerFailure classifies a failure of the wait for the headers. The timer

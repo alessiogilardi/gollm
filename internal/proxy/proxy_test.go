@@ -394,3 +394,175 @@ func TestHeaderFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestHasData(t *testing.T) {
+	for in, want := range map[string]bool{
+		"": false, ": ping\n\n": false, "\n\r\n": false, "data: {}\n": true,
+		": ping\n\ndata: x\n": true, "da": false, "event: x\ndata: y\n": true,
+	} {
+		if hasData([]byte(in)) != want {
+			t.Errorf("%q", in)
+		}
+	}
+}
+
+// sse sends the headers of a stream and then lets h write the events.
+func sse(h func(w io.Writer, flush func(), r *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		flush := w.(http.Flusher).Flush
+		flush()
+		h(w, flush, r)
+	}
+}
+
+// failsOver checks that a streaming request is answered by the second target
+// and that the first attempt was recorded with the given reason.
+func failsOver(t *testing.T, extra string, first http.HandlerFunc, reason string) *gateway {
+	t.Helper()
+	second := fake(t, status(200, okBody))
+	g := start(t, extra, true, fake(t, first), second)
+	res, body := g.post(t, streamReq)
+	if res.StatusCode != 200 || body != okBody {
+		t.Fatalf("%d %.200q", res.StatusCode, body)
+	}
+	for _, a := range g.reg.Snapshot().Recent {
+		if a.Provider == "p0" {
+			if a.Error != reason {
+				t.Errorf("error = %q, want %q", a.Error, reason)
+			}
+			return g
+		}
+	}
+	t.Error("the failed attempt was not recorded")
+	return g
+}
+
+var firstTarget = config.Target{Provider: "p0", Model: "real0"}
+
+const shortFirstData = "timeouts: {first_data: 200ms}\n"
+
+func TestFirstDataTimeoutFailsOver(t *testing.T) {
+	g := failsOver(t, shortFirstData, sse(func(_ io.Writer, _ func(), r *http.Request) {
+		<-r.Context().Done()
+	}), "timeout waiting for the first data")
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("a timeout must cool the target down")
+	}
+}
+
+func TestFirstDataIgnoresCommentsAndBlankLines(t *testing.T) {
+	failsOver(t, shortFirstData, sse(func(w io.Writer, flush func(), r *http.Request) {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-tick.C:
+				io.WriteString(w, ": ping\n\n\r\n")
+				flush()
+			}
+		}
+	}), "timeout waiting for the first data")
+}
+
+func TestFirstDataTimeoutWithoutFailover(t *testing.T) {
+	u := fake(t, sse(func(_ io.Writer, _ func(), r *http.Request) { <-r.Context().Done() }))
+	g := start(t, shortFirstData, false, u)
+	if res, body := g.post(t, streamReq); res.StatusCode != 504 {
+		t.Errorf("%d %s", res.StatusCode, body)
+	}
+}
+
+func TestHeldCommentsAreForwarded(t *testing.T) {
+	first := fake(t, sse(func(w io.Writer, flush func(), _ *http.Request) {
+		io.WriteString(w, ": a\n\n")
+		flush()
+		time.Sleep(10 * time.Millisecond)
+		io.WriteString(w, "data: x\n\ndata: [DONE]\n\n")
+	}))
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, first, second)
+	res, body := g.post(t, streamReq)
+	if res.StatusCode != 200 || body != ": a\n\ndata: x\n\ndata: [DONE]\n\n" || second.calls.Load() != 0 {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+}
+
+func TestHeldCommentsLimit(t *testing.T) {
+	g := failsOver(t, "", sse(func(w io.Writer, flush func(), r *http.Request) {
+		line := ": " + strings.Repeat(".", 1021) + "\n"
+		for range 70 {
+			io.WriteString(w, line)
+		}
+		flush()
+		<-r.Context().Done()
+	}), "no data before limit")
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("a flood of comments must cool the target down")
+	}
+}
+
+// Comments below the limit, in several reads, must all reach the client.
+func TestManyHeldCommentsAreForwarded(t *testing.T) {
+	want := strings.Repeat(": "+strings.Repeat(".", 1021)+"\n", 60) + "data: x\n\n"
+	u := fake(t, sse(func(w io.Writer, _ func(), _ *http.Request) { io.WriteString(w, want) }))
+	g := start(t, "", false, u)
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != want {
+		t.Errorf("%d, %d bytes, want %d", res.StatusCode, len(body), len(want))
+	}
+}
+
+func TestHasDataAcrossReads(t *testing.T) {
+	u := fake(t, sse(func(w io.Writer, flush func(), _ *http.Request) {
+		io.WriteString(w, "da")
+		flush()
+		time.Sleep(10 * time.Millisecond)
+		io.WriteString(w, "ta: x\n\n")
+	}))
+	g := start(t, "", false, u)
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != "data: x\n\n" {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+}
+
+func TestEmptyBodyFailsOver(t *testing.T) {
+	g := failsOver(t, "", status(200, ""), "no data before end")
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("an empty answer must not cool the target down")
+	}
+}
+
+func TestOnlyCommentsThenEOFFailsOver(t *testing.T) {
+	g := failsOver(t, "", sse(func(w io.Writer, _ func(), _ *http.Request) {
+		io.WriteString(w, ": a\n\n")
+	}), "no data before end")
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("an empty answer must not cool the target down")
+	}
+}
+
+// The rule follows the type of the response, not the "stream" of the request.
+func TestFirstDataFollowsResponseType(t *testing.T) {
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, fake(t, status(200, okBody)), second)
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != okBody || second.calls.Load() != 0 {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+}
+
+func TestNonRetriableStatusIsForwarded(t *testing.T) {
+	for _, body := range []string{`{"error":{}}`, ""} {
+		first := fake(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(400)
+			io.WriteString(w, body)
+		})
+		second := fake(t, status(200, okBody))
+		g := start(t, "", true, first, second)
+		if res, got := g.post(t, streamReq); res.StatusCode != 400 || got != body || second.calls.Load() != 0 {
+			t.Errorf("%d %q", res.StatusCode, got)
+		}
+	}
+}
