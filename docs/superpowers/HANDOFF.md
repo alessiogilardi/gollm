@@ -1,6 +1,18 @@
 # Handoff · piano di miglioramento di gollm
 
-Sessione del 21–22 dicembre 2026. Da qui si riparte con l'esecuzione della **fase 0**.
+Sessione del 21–22 dicembre 2026. **Fase 0 completata il 22 dicembre** (merge `🔀 Merge CI and releases` su `main`, non pushato; tag locale `v0.0.0`). Da qui si riparte con la **fase 1**, in modalità subagent-driven.
+
+## Fase 0: esito
+
+- Domande aperte risolte: esecuzione nativa, documentazione committata su `main` prima del ramo.
+- Differenze dal piano, dopo quattro giri di revisione Codex:
+  - `release-assets.yml` separato e riavviabile a mano;
+  - concurrency a livello di workflow;
+  - `parse_squash_commits = false`;
+  - il job di rilascio salta se `main` è andato avanti, invece di `git reset --hard`;
+  - `trailing-whitespace` esclude i `.go`.
+- Le stesse correzioni valgono per il template Python di `py-project-creator`, che non è stato toccato.
+- Da fare dopo il push dell'utente: verificare `v0.0.0` sul remoto e la PR di prova con un test rotto, se l'utente la autorizza.
 
 ## Stato
 
