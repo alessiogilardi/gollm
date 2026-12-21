@@ -7,6 +7,13 @@ on:
 permissions:
   contents: read
 
+# Queue whole runs in push order. GitHub keeps one pending run per group, so a newer push replaces
+# an older pending one, and its release also covers the older commits. A job-level group would
+# queue in the order CI finishes, and a stale commit could displace the newest one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml
@@ -14,9 +21,6 @@ jobs:
   release:
     needs: ci
     runs-on: ubuntu-latest
-    concurrency:
-      group: ${{ github.workflow }}-release-${{ github.ref_name }}
-      cancel-in-progress: false
     permissions:
       contents: write # release commit, tag and GitHub Release
     outputs:
