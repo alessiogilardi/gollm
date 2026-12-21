@@ -167,19 +167,78 @@ Dare priorità alla qualità dei dati prima di persisterli. Aggiungere in ordine
 
 **Accettazione.** A funzionalità spente non si creano file. Con disco pieno, snapshot corrotto o writer lento il gateway continua a inoltrare richieste e segnala il problema. Un riavvio non duplica i consumi. Un provider senza tariffa non appare gratuito.
 
-## 5. Sequenza di consegna
+### F6 · Riconoscere gli errori dentro lo stream
+
+**Problema.** Alcuni provider, come OpenRouter, segnalano un errore a stream già aperto con un evento che contiene un oggetto `error`, dopo aver inviato HTTP 200. Oggi [relay](../internal/proxy/proxy.go) registra il tentativo come riuscito.
+
+**Interventi.** Cercare un oggetto `error` di primo livello nella coda già conservata per usage, con la stessa tecnica di [usage.go](../internal/proxy/usage.go): nessuna analisi del contenuto e nessuna memoria aggiuntiva. Registrare l'esito come stream interrotto con causa `upstream_stream_error`. Il corpo inoltrato al client resta invariato e non scatta failover, perché la risposta è già iniziata. Applicare il cooldown di errore come per uno stream interrotto.
+
+**Accettazione.** Un evento di errore nell'ultimo blocco produce un tentativo fallito. Un testo generato che contiene la parola `"error"` fra virgolette non viene scambiato per un errore. Un errore uscito dalla finestra conservata resta non rilevato: documentare il limite.
+
+### F7 · Timeout per provider
+
+**Problema.** I timeout sono globali. Un provider rapido e uno lento condividono la stessa attesa, che va tarata sul più lento.
+
+**Interventi.** Consentire in `providers.*.timeouts` gli stessi campi della sezione globale, compresi quelli introdotti da P4. Un campo assente eredita il valore globale. Validare i valori come quelli globali.
+
+**Accettazione.** Due provider con timeout diversi scadono ciascuno al proprio valore nello stesso alias con failover. Una config senza override si comporta come oggi. Un reload applica i nuovi valori alle sole richieste successive.
+
+### F8 · Header aggiuntivi per provider (opzionale)
+
+**Problema.** Alcuni provider usano header facoltativi per identificare l'applicazione, per esempio `HTTP-Referer` e `X-Title` su OpenRouter. Oggi non si possono inviare.
+
+**Interventi.** Aggiungere `providers.*.headers` con valori statici. Rifiutare in validazione `Authorization`, `Content-Type`, `Host` e gli header hop-by-hop: le credenziali restano solo in `api_key_env`. Non mostrare i valori in log, `/stats` o `/metrics`.
+
+**Accettazione.** Gli header configurati arrivano al provider indicato e a nessun altro. Una config con un header vietato non parte e un reload con lo stesso errore mantiene la config precedente.
+
+### F9 · Proteggere gli endpoint di monitoraggio
+
+**Problema.** `/stats`, `/metrics` e la dashboard sono aperti anche quando il gateway ascolta in rete. Mostrano provider, modelli e conteggi.
+
+**Interventi.** Aggiungere `server.protect_monitoring`, falso per impostazione predefinita. Se vero, `/stats` e `/metrics` richiedono la chiave del gateway come `/v1/*`. La pagina `/` resta pubblica perché contiene solo il codice della dashboard, senza dati. Il browser non invia header `Authorization` aprendo una pagina, quindi la dashboard chiede la chiave all'utente, la conserva solo nella sessione del browser e la invia come Bearer nelle sue richieste a `/stats`. `/healthz` resta sempre libero per systemd e per i controlli dei sottoprocessi.
+
+**Accettazione.** Con l'opzione attiva e senza chiave, `/stats` e `/metrics` rispondono 401 e `/` non mostra dati. Con la chiave corretta la dashboard funziona come oggi. L'opzione attiva senza `server.api_key_env` è un errore di configurazione.
+
+### F10 · Log per richiesta
+
+**Problema.** Su stderr finiscono solo i tentativi falliti. Senza dashboard aperta non si ricostruisce che cosa è successo a una richiesta.
+
+**Interventi.** Aggiungere il flag `--access-log`, spento di default. Scrive una riga strutturata per richiesta logica con ID, alias, client se noto, esito, stato, durata, tempo al primo byte e tentativi con provider, modello e causa. Riusare il record di F1: nessun prompt, nessuna risposta, nessun header arbitrario.
+
+**Accettazione.** Il caso guida di F1 produce una sola riga con due tentativi. Con il flag spento non si scrive nulla in più. Il throughput resta nel budget di P1 con il flag attivo.
+
+### F11 · Prontezza del servizio (opzionale)
+
+**Problema.** `/healthz` indica solo che il processo risponde. Non dice se gli alias possono essere serviti.
+
+**Interventi.** Aggiungere `GET /readyz`: 200 se ogni alias ha almeno una destinazione con chiave presente e fuori cooldown, altrimenti 503 con l'elenco degli alias non serviti. Non contattare i provider: la risposta deriva solo da config, ambiente e stato del router. Lasciare invariato `/healthz` e il contratto del sottoprocesso.
+
+**Accettazione.** Un alias le cui destinazioni sono tutte senza chiave o in cooldown rende `/readyz` 503. Un alias con una destinazione senza chiave e un'altra utilizzabile resta pronto. Allo scadere del cooldown torna 200 senza nuove richieste. La risposta non contiene chiavi.
+
+## 5. Infrastruttura
+
+### I1 · Integrazione continua e rilasci
+
+**Problema.** Il repository non ha CI né tag. La versione deriva da `git describe` e i binari per il Pi si producono solo a mano con `make dist`.
+
+**Interventi.** Aggiungere una GitHub Action che esegue `make check` e `make dist` su ogni push e pull request. Aggiungere un flusso di rilascio come nei progetti Python dell'utente: a ogni push su `main`, dopo la CI, la versione si calcola dai gitmoji dall'ultimo tag. Se un commit la richiede, si crea il tag `v*` e si pubblicano i binari di `make dist` con i checksum SHA-256. Nessuna nuova dipendenza nel modulo Go.
+
+**Accettazione.** Una pull request con un test rotto risulta fallita. Un rilascio produce una release con un binario per ogni piattaforma di `make dist` e la versione corretta nella riga `ready`.
+
+## 6. Sequenza di consegna
 
 | Fase | Contenuto | Criterio di uscita |
 |---|---|---|
-| 1 · Misure e stabilità | P1, P4 | baseline riproducibile, timeout verificati, stream lunghi integri |
-| 2 · Tracciamento minimo | F1, F2, prima vista di F4 | caso 429 → 200 ricostruibile, cancellazioni distinte, copertura token visibile |
-| 3 · Memoria e carico | P2, P3 | confronto prima/dopo con tracciamento attivo, limiti e recupero verificati sul Pi |
-| 4 · Routing e operatività | F3, completamento F4 | cambio provider senza modifiche al client, metriche coerenti con il router |
+| 0 · Rete di sicurezza | I1 | CI verde su `main`, primo rilascio con binari |
+| 1 · Misure e stabilità | P1, P4, F6 | baseline riproducibile, timeout verificati, stream lunghi integri |
+| 2 · Tracciamento minimo | F1, F2, F10, prima vista di F4 | caso 429 → 200 ricostruibile, cancellazioni distinte, copertura token visibile |
+| 3 · Memoria e carico | P2, P3, F7 | confronto prima/dopo con tracciamento attivo, limiti e recupero verificati sul Pi |
+| 4 · Routing e operatività | F3, F9, completamento F4, opzionali F8 e F11 | cambio provider senza modifiche al client, metriche coerenti con il router |
 | 5 · Estensioni opzionali | F5 | persistenza e costi isolati dal percorso di inoltro |
 
 Ripetere le prove ordinarie dopo ogni fase. Se un obiettivo non viene raggiunto, registrare il risultato e il compromesso prima di cambiare soglia. Una riduzione di RSS ottenuta rifiutando parte del carico non vale come ottimizzazione.
 
-## 6. Come ripetere le verifiche
+## 7. Come ripetere le verifiche
 
 Dalla radice del progetto, su una macchina che consenta connessioni loopback e disponga di Go, make e ps.
 

@@ -1,0 +1,93 @@
+# Handoff · piano di miglioramento di gollm
+
+Sessione del 21–22 dicembre 2026. Da qui si riparte con l'esecuzione della **fase 0**.
+
+## Stato
+
+- **Su `main`, committati** (non pushati: `main` è 2 commit avanti a `origin/main`):
+  - `09438e5`: `docs/obiettivi.md` (obiettivi P1–P4, F1–F5) e il link nel README;
+  - `508e143`: `AGENTS.md` (vincoli e regole, per ogni agente) e `CLAUDE.md` (importa `AGENTS.md` e aggiunge la revisione con Codex).
+- **Non committati:**
+  - `docs/obiettivi.md`, modificato: aggiunti F6–F11, la sezione "5. Infrastruttura" con I1 e la fase 0 nella sequenza, e il rilascio automatico dai gitmoji;
+  - `docs/superpowers/`: le sei spec, i sei piani e questo file.
+- Nessun codice è stato modificato.
+
+## Documenti
+
+| Fase | Contenuto | Spec | Piano |
+|---|---|---|---|
+| 0 | CI e rilasci (I1) | `specs/2026-12-21-fase0-ci-rilasci-design.md` | `plans/2026-12-21-fase0-ci-rilasci.md` |
+| 1 | Misure, timeout, errori nello stream (P1, P4, F6) | `specs/…fase1-misure-stabilita-design.md` | `plans/…fase1-misure-stabilita.md` |
+| 2 | Tracciamento delle richieste (F1, F2, F10, F4 parte) | `specs/…fase2-tracciamento-design.md` | `plans/…fase2-tracciamento.md` |
+| 3 | Memoria, concorrenza, timeout per provider (P2, P3, F7) | `specs/…fase3-memoria-carico-design.md` | `plans/…fase3-memoria-carico.md` |
+| 4 | Routing, client, monitoraggio, header, `/readyz` (F3, F4, F8, F9, F11) | `specs/…fase4-routing-operativita-design.md` | `plans/…fase4-routing-operativita.md` |
+| 5 | Snapshot, eventi JSONL, costi (F5) | `specs/…fase5-storico-costi-design.md` | `plans/…fase5-storico-costi.md` |
+
+Le fasi vanno in ordine: ogni piano presuppone il codice delle fasi precedenti. La fonte dei criteri di accettazione è `docs/obiettivi.md`; le spec aggiungono nomi, default e decisioni.
+
+## Decisioni dell'utente
+
+- **Rilasci come nei suoi progetti Python** (skill `py-project-creator`):
+  - python-semantic-release con parser emoji, action fissate per SHA, dependabot;
+  - hook con `prek` per gitmoji e niente `Co-authored-by`.
+  - A ogni push su `main` la versione si calcola dai gitmoji; esce una versione solo se un commit la richiede.
+- **`timeouts.first_data` attivo di default a 30s**, anche se cambia il comportamento per i provider lenti a inviare il primo token. `timeouts.idle` resta spento.
+- **Tutte le mancanze proposte entrano nel piano** (F6–F11 e I1).
+- **Si procede con tutte le fasi** ("vai con tutto").
+
+## Scelte di Claude da far confermare in lettura
+
+Sono segnate nelle spec come *[scelta di Claude]*. Le principali:
+
+- **Configurazione e default:**
+  - `releaserc.toml` al posto di `pyproject.toml`: l'action v10.7.0 ha l'input `config_file`, verificato;
+  - `server.max_concurrent` e `server.protect_monitoring` spenti di default.
+- **Comportamento:**
+  - L'ID del provider passa da `X-Request-Id` a `X-Upstream-Request-ID`.
+  - Una risposta 2xx senza dati fa scattare il failover (`no data before end`).
+  - Il commit che introduce `first_data` usa 💥, così compare fra le Breaking Changes.
+  - Il gateway non segue i redirect dei provider.
+  - Un alias vincolato (`priority` senza failover) non passa mai a un altro target.
+- **Sicurezza:**
+  - `/stats` e `/metrics` protetti accettano solo la chiave del gateway, non quelle dei client.
+  - Due chiavi con lo stesso valore sono un errore di configurazione.
+- **Fase 5:** alla chiusura, 2 s per gli eventi e 1 s garantito per l'ultimo snapshot.
+- **Lacune documentate invece di colmate:**
+  - heap e goroutine del gateway non si misurano da fuori senza un endpoint di debug, che non si aggiunge;
+  - la prova di pressione sulla memoria passa alla fase 3.
+
+## Domande aperte per l'utente
+
+1. **Modo di esecuzione.** Raccomandazione: nativo per la fase 0, subagent-driven dalla fase 1, che tocca il percorso delle richieste.
+2. **Commit della documentazione non committata.** Proposta: un commit `📝` su `main` prima di creare il ramo `fase-0-ci`.
+
+## Come riprendere
+
+1. Leggi `CLAUDE.md`, `AGENTS.md`, la spec e il piano della fase 0.
+2. Fai le due domande aperte, se l'utente non ha già risposto.
+3. Esegui il piano con `superpowers:executing-plans` (nativo) o `superpowers:subagent-driven-development`.
+4. A fine fase: `make check`, poi `codex exec review --base main`. Riporta all'utente i rilievi corretti e quelli respinti con il motivo, poi fai il merge con `git merge --no-ff` e un messaggio gitmoji.
+5. Push solo su richiesta dell'utente.
+
+## Note pratiche
+
+- **Codex CLI:**
+  - revisione delle modifiche: `codex exec review --uncommitted` o `--base main`, con `-o <file>` per salvare l'esito (richiede fino a 10 minuti);
+  - revisione di documenti: `codex exec -s read-only -o <file> "<istruzioni>"`.
+- **`gh` non è installato in locale.** Per gli SHA delle action usa `git ls-remote --tags <repo>` o `curl` su `raw.githubusercontent.com`.
+- **Convenzioni dei commit:**
+  - gitmoji, con la skill `commit-moji`, senza `Co-authored-by`;
+  - la storia vecchia usa `feat:`/`docs:`, gli ultimi commit già i gitmoji.
+- **Misure di riferimento** (macOS ARM64, Go 1.27.5, revisione `5aaf3f0`):
+
+| Variante | RSS |
+|---|---|
+| a riposo | 12,5 MiB |
+| 50 stream, prompt da 4 KiB | 25,9–26,4 MiB |
+| 50 stream, prompt da 200 KiB | 56,7–59,2 MiB |
+| prompt da 200 KiB, con `GOGC=50` | 50,8–51,6 MiB |
+| prompt da 200 KiB, con `GOMEMLIMIT=40MiB` | 48,4–49,4 MiB |
+| prompt da 200 KiB, buffer preallocato e corpo rilasciato prima dello stream | 51,6–54,0 MiB |
+
+  Il binario pesa circa 7,4 MiB. `deploy/gollmd.service` imposta già `GOMEMLIMIT=48MiB`.
+- **Gara del timer degli header** (`internal/proxy/proxy.go`, `send`): è possibile leggendo il codice, ma non si è riprodotta in 82.000 richieste. La correzione è il task 1 della fase 1.
