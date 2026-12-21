@@ -57,7 +57,8 @@ jobs:
           git_committer_email: actions@users.noreply.github.com
           config_file: releaserc.toml
 
-  # A separate job, so that "Re-run failed jobs" retries only the build and upload.
+  # Repair a failed upload by dispatching "Release assets" by hand: a rerun of this workflow
+  # joins the release queue and can displace a newer pending push.
   assets:
     needs: release
     if: needs.release.outputs.released == 'true'

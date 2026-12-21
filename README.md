@@ -248,9 +248,9 @@ Il rilascio crea il commit `🔧 Release vX.Y.Z`, che aggiorna solo `CHANGELOG.m
 [release su GitHub](https://github.com/alessiogilardi/gollm/releases) i binari e il file
 `SHA256SUMS` (`.github/workflows/release-assets.yml`). Il binario riporta la versione del tag
 nella riga `ready`. Se la compilazione o il caricamento falliscono, la versione esiste già senza
-binari: si ripara con "Re-run failed jobs" sull'esecuzione fallita, oppure avviando a mano il
-workflow "Release assets" con il tag; i file già caricati vengono sostituiti. Per verificare i
-file scaricati:
+binari: si ripara avviando a mano il workflow "Release assets" con il tag, che sostituisce i
+file già caricati. Meglio non rilanciare l'esecuzione di "Release" fallita: entra nella coda dei
+rilasci e può prendere il posto di un push più recente. Per verificare i file scaricati:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
