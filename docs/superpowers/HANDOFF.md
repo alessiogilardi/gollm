@@ -1,6 +1,6 @@
 # Handoff · piano di miglioramento di gollm
 
-Sessione del 21–22 dicembre 2026. **Fasi 0–2** pushate (`v0.0.0`, `v0.1.0`, `v0.2.0`). **Fase 3** unita in `main` il 22 dicembre (`253641b`), non pushata. Si riparte con la **fase 4**, in modalità subagent-driven.
+Sessione del 21–22 dicembre 2026. **Fasi 0–3** pushate (`v0.0.0`–`v0.3.0`). **Fase 4** unita in `main` il 22 dicembre (`645a308`), non pushata. Si riparte con la **fase 5**, in modalità subagent-driven.
 
 ## Fase 0: esito
 
@@ -14,9 +14,54 @@ Sessione del 21–22 dicembre 2026. **Fasi 0–2** pushate (`v0.0.0`, `v0.1.0`, 
 - Le stesse correzioni valgono per il template Python di `py-project-creator`, che non è stato toccato.
 - Da fare dopo il push dell'utente: verificare `v0.0.0` sul remoto e la PR di prova con un test rotto, se l'utente la autorizza.
 
+## Fase 4: esito
+
+- Unita in `main` con `645a308` (`--no-ff`), non pushata. Il push di `main` rilascerebbe `v0.4.0`.
+- Nuove funzioni:
+  - **cooldown:** gestiti solo dal router, per provider e modello, con la causa; `/stats` mostra `cooldown_active` e `cooldown_until`;
+  - **`when_all_cooling: refuse`:** 429 o 503 `all_targets_cooling` immediato, con `Retry-After`;
+  - **alias vincolati:** non passano mai al secondo target;
+  - **`server.passthrough`;**
+  - **`unsupported`** (`images`, `tools`): risposta 400 `no_compatible_target`;
+  - **`server.clients`:** applicazioni con nome, conteggi in `/stats` e nella sezione "Applicazioni" della dashboard, nessuna metrica Prometheus per decisione dell'utente;
+  - **`server.protect_monitoring`:** `/stats` e `/metrics` solo con la chiave del gateway, con login nella dashboard;
+  - **`providers.*.headers`:** header statici con elenco di vietati; i redirect dei provider non vengono più seguiti (classe `redirect`);
+  - **`/readyz`;**
+  - **ID della richiesta** in coda a ogni errore del gateway.
+- Misure, macOS, rispetto alla v0.3.0:
+
+  | Misura | v0.3.0 | Fase 4 |
+  |---|---|---|
+  | memtest 4 KiB | 26,1 MB | 26,7 MB |
+  | memtest 200 KiB | 53,8 MB | 53,8 MB |
+  | loadtest (rps) | 223,1 | 223,2 |
+
+  Tutte le risposte sono complete. Sul Pi non misurata.
+- Codex, tre passaggi sull'intero ramo:
+  - **corretti:**
+    - `Idempotency-Key`, `X-Idempotency-Key` e `X-Request-ID` vietati negli header;
+    - `last_cooldown_until` riportato all'ultimo cooldown registrato;
+    - nomi di client che coincidono con proprietà JavaScript;
+  - **respinto:** un modello chiamato letteralmente `_other` non mostra il cooldown in `/stats` (stessa classe della collisione di etichette della fase 2).
+- Scelte di Claude da confermare (elenco completo nel resoconto della fase):
+  - **header vietati in più:** `Accept-Encoding`, `Content-Encoding` ed `Expect`;
+  - **`/readyz` per alias vincolati:** giudicati dal primo target;
+  - **turno del round-robin:** uno per combinazione di capacità richieste;
+  - **riconoscimento di immagini e tool:** scorrendo i byte JSON, non decodificando;
+  - **nomi di client:** non possono iniziare con `_`;
+  - **401:** contati sotto `_default`;
+  - **`/readyz`:** mostra senza chiave i nomi degli alias non serviti.
+- Da fare dall'utente: controllo nel browser del login della dashboard con `protect_monitoring`.
+- Imprecisioni rimandate (32): le principali sono
+  - soglie di tempo strette nei test;
+  - un costo doppio di analisi per chiavi JSON con escape;
+  - il limite di 1000 cooldown che ora conta di più;
+  - alcune formulazioni nel README.
+- Prossima fase: 5.
+
 ## Fase 3: esito
 
-- Unita in `main` con `253641b` (`--no-ff`), non pushata. Il push di `main` rilascerebbe `v0.3.0`.
+- Unita in `main` con `253641b` (`--no-ff`) e pushata: rilascio `v0.3.0`.
 - Nuova configurazione:
   - `server.max_concurrent`: 503 `gateway_busy` immediato, metrica `gollm_admitted_requests`;
   - `server.body_timeout`: 408 `body_timeout`;
