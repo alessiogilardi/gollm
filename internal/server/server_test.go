@@ -2,10 +2,12 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/alessiogilardi/gollm/internal/metrics"
 )
 
 func writeConfig(t *testing.T, path, body string) {
@@ -309,7 +313,9 @@ func TestInterruptedIsFinishedOnce(t *testing.T) {
 	}))
 	defer up.Close()
 	t.Setenv("TEST_PROVIDER_KEY", "k")
-	_, ts, _ := setup(t, yamlFor(up.URL, "fast", ""))
+	s, ts, _ := setup(t, yamlFor(up.URL, "fast", ""))
+	var log bytes.Buffer
+	s.SetAccessLog(slog.New(slog.NewTextHandler(&log, nil)))
 
 	res, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
 		strings.NewReader(`{"model":"fast","stream":true}`))
@@ -321,6 +327,11 @@ func TestInterruptedIsFinishedOnce(t *testing.T) {
 	st := readStats(t, ts.URL, 1)
 	if st.Requests[0].Outcome != "interrupted" || st.Service.Inflight != 0 || st.Service.Outcomes["interrupted"] != 1 {
 		t.Errorf("stats = %+v", st)
+	}
+	// The line is written although the handler aborts.
+	ts.Close()
+	if out := log.String(); strings.Count(out, "msg=request") != 1 || !strings.Contains(out, "outcome=interrupted") {
+		t.Errorf("log = %q", out)
 	}
 }
 
@@ -581,5 +592,95 @@ func TestStatsUnderLoad(t *testing.T) {
 	}
 	if st.Service.Inflight != 0 || total != writers*each {
 		t.Errorf("inflight = %d, outcomes = %v (sum %d)", st.Service.Inflight, st.Service.Outcomes, total)
+	}
+}
+
+// guideCase sends one request whose first target answers 429 and whose second
+// answers 200. It closes the server, so that every handler has returned.
+func guideCase(t *testing.T, configure func(*Server)) {
+	t.Helper()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), `"limited"`) {
+			w.Header().Set("X-Request-Id", "up-429")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"secret-answer"}}]}`)
+	}))
+	t.Cleanup(up.Close)
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	s, ts, _ := setup(t, fmt.Sprintf(`
+providers:
+  p: {base_url: %s, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  fast: {failover: true, targets: [{provider: p, model: limited}, {provider: p, model: real}]}
+`, up.URL))
+	configure(s)
+	res, body := chat(t, ts.URL, "", `{"model":"fast","messages":[{"role":"user","content":"secret-prompt"}]}`)
+	if res.StatusCode != 200 {
+		t.Fatalf("chat: %d %s", res.StatusCode, body)
+	}
+	ts.Close()
+}
+
+func TestAccessLogLine(t *testing.T) {
+	var buf bytes.Buffer
+	guideCase(t, func(s *Server) { s.SetAccessLog(slog.New(slog.NewJSONHandler(&buf, nil))) })
+
+	out := buf.String()
+	if strings.Count(out, "\n") != 1 {
+		t.Fatalf("want one line, got %q", out)
+	}
+	if strings.Contains(out, "secret-") {
+		t.Errorf("content in the log: %s", out)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"id", "alias", "client", "outcome", "status", "duration_ms", "first_byte_ms", "attempts"} {
+		if _, ok := line[key]; !ok {
+			t.Errorf("no %q in %s", key, out)
+		}
+	}
+	if line["msg"] != "request" || line["alias"] != "fast" || line["outcome"] != "success" ||
+		line["status"] != 200.0 || line["attempts"] != 2.0 {
+		t.Errorf("line = %s", out)
+	}
+	first, _ := line["attempt.1"].(map[string]any)
+	if first["class"] != "rate_limited" || first["provider"] != "p" || first["model"] != "limited" ||
+		first["status"] != 429.0 || first["upstream_id"] != "up-429" {
+		t.Errorf("attempt.1 = %v", first)
+	}
+	if second, _ := line["attempt.2"].(map[string]any); second["model"] != "real" || second["status"] != 200.0 {
+		t.Errorf("attempt.2 = %v", line["attempt.2"])
+	}
+}
+
+func TestAccessLogOff(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(old)
+	guideCase(t, func(*Server) {})
+	if strings.Contains(buf.String(), "msg=request") {
+		t.Errorf("logged without SetAccessLog: %s", buf.String())
+	}
+}
+
+// The text handler, the one gollmd uses, must print the number and not the
+// address of the *int64.
+func TestAccessLogFirstByte(t *testing.T) {
+	ms := int64(7)
+	for want, rec := range map[string]*metrics.Request{
+		"first_byte_ms=7 ":     {FirstByteMS: &ms},
+		"first_byte_ms=<nil> ": {},
+	} {
+		var buf bytes.Buffer
+		logRequest(slog.New(slog.NewTextHandler(&buf, nil)), rec)
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("want %q in %s", want, buf.String())
+		}
 	}
 }

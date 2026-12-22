@@ -2,14 +2,17 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -30,6 +33,7 @@ type Server struct {
 	proxy   *proxy.Proxy
 	metrics *metrics.Registry
 	started time.Time
+	access  atomic.Pointer[slog.Logger] // nil: no access log
 }
 
 // New loads the configuration file and builds the server.
@@ -58,6 +62,10 @@ func (s *Server) Reload() error {
 
 // Config returns the configuration in use.
 func (s *Server) Config() *config.Config { return s.cfg.Load() }
+
+// SetAccessLog makes the server write one line to l for every logical request,
+// when it ends. A nil l turns it off.
+func (s *Server) SetAccessLog(l *slog.Logger) { s.access.Store(l) }
 
 // Handler returns the routes. Only /v1/ is protected by the gateway key.
 func (s *Server) Handler() http.Handler {
@@ -118,12 +126,41 @@ func (s *Server) track(next http.HandlerFunc) http.HandlerFunc {
 				}
 			}
 			s.metrics.Finish(rec, time.Now())
+			if l := s.access.Load(); l != nil {
+				logRequest(l, rec)
+			}
 			if p != nil {
 				panic(p)
 			}
 		}()
 		next(tw, r.WithContext(ctx))
 	}
+}
+
+// logRequest writes the access log line of a finished request. It takes only
+// the fields of the record, never headers or content.
+func logRequest(l *slog.Logger, rec *metrics.Request) {
+	// Dereferenced: the text handler would print the pointer's address.
+	var firstByte any
+	if rec.FirstByteMS != nil {
+		firstByte = *rec.FirstByteMS
+	}
+	attrs := []slog.Attr{
+		slog.String("id", rec.ID),
+		slog.String("alias", rec.Alias),
+		slog.String("client", rec.Client),
+		slog.String("outcome", string(rec.Outcome)),
+		slog.Int("status", rec.Status),
+		slog.Int64("duration_ms", rec.DurationMS),
+		slog.Any("first_byte_ms", firstByte),
+		slog.Int("attempts", len(rec.Attempts)),
+	}
+	for _, a := range rec.Attempts {
+		attrs = append(attrs, slog.Group("attempt."+strconv.Itoa(a.Seq),
+			"provider", a.Provider, "model", a.Model, "status", a.Status,
+			"class", a.Class, "upstream_id", a.UpstreamID))
+	}
+	l.LogAttrs(context.Background(), slog.LevelInfo, "request", attrs...)
 }
 
 // trackingWriter notes when the first byte of the body is written, whoever

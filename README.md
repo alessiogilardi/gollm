@@ -151,6 +151,16 @@ resta attiva la config precedente. Contatori e cooldown non si azzerano. L'indir
 non cambia, e le variabili d'ambiente di un processo avviato nemmeno: per una chiave nuova serve
 un riavvio.
 
+### Log per richiesta (`--access-log`)
+
+Con `--access-log` (spento di default) ogni richiesta a `/v1/chat/completions`, quando finisce,
+scrive su stderr una riga `msg=request` con `id` (lo stesso di `X-Request-ID`), `alias`, `client`
+(per ora vuoto), `outcome`, `status`, `duration_ms`, `first_byte_ms` (`<nil>` se al client non è
+stato scritto nulla), il numero di tentativi (`attempts`) e, per ognuno, `attempt.N.provider`,
+`.model`, `.status`, `.class` e `.upstream_id`. La riga non contiene prompt, risposte, header o
+corpi d'errore. `attempt.N.upstream_id` è l'`X-Request-Id` del provider, utile per chiedere
+assistenza anche sui tentativi falliti.
+
 ## Sicurezza
 
 - Le chiavi stanno solo nelle variabili d'ambiente. Non compaiono in log, `/stats` o `/metrics`.
