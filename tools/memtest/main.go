@@ -1,6 +1,8 @@
 // Command memtest measures the memory of gollmd, idle and with many concurrent
 // requests against a fake upstream, streaming (-mode sse) or not (-mode json).
-// It exits 1 unless every response is complete. It works on macOS and Linux:
+// A 503 gateway_busy (server.max_concurrent, set through -extra-yaml) counts as
+// rejected, not as a failure. It exits 1 unless every other response is
+// complete. It works on macOS and Linux:
 //
 //	go run ./tools/memtest -bin dist/gollmd
 package main
@@ -31,7 +33,7 @@ func main() {
 	}
 }
 
-// run reports whether every response was complete. It returns, rather than
+// run reports whether every accepted response was complete. It returns, rather than
 // exiting, so that its deferred calls stop gollmd first.
 func run() bool {
 	bin := flag.String("bin", "dist/gollmd", "gollmd binary to measure")
@@ -40,6 +42,8 @@ func run() bool {
 	size := flag.Int("prompt", 4<<10, "prompt size in bytes")
 	mode := flag.String("mode", "sse", "response mode: sse or json")
 	stderr := flag.Bool("stderr", false, "forward the stderr of gollmd")
+	recovery := flag.Duration("recover", 0, "also measure RSS this long after the streams end, to see memory return")
+	extraYAML := flag.String("extra-yaml", "", "text added to the generated configuration")
 	flag.Parse()
 	if *mode != "sse" && *mode != "json" {
 		log.Fatalf("unknown -mode %q: use sse or json", *mode)
@@ -77,7 +81,7 @@ func run() bool {
 		log.Fatal(err)
 	}
 	cfg := filepath.Join(dir, "config.yaml")
-	yaml := fmt.Sprintf("providers:\n  fake: {base_url: %s}\n", upstream.URL)
+	yaml := configYAML(upstream.URL, *extraYAML)
 	if err := os.WriteFile(cfg, []byte(yaml), 0o600); err != nil {
 		log.Fatal(err)
 	}
@@ -112,7 +116,7 @@ func run() bool {
 
 	body := fmt.Sprintf(`{"model":"fake/m","stream":%t,"messages":[{"role":"user","content":%q}]}`,
 		sse, strings.Repeat("p", *size))
-	var complete atomic.Int32
+	var complete, rejected atomic.Int32
 	var wg sync.WaitGroup
 	for range *streams {
 		wg.Add(1)
@@ -126,6 +130,10 @@ func run() bool {
 			}
 			defer res.Body.Close()
 			out, err := io.ReadAll(res.Body)
+			if err == nil && busy(res.StatusCode, out) {
+				rejected.Add(1)
+				return
+			}
 			ok := err == nil && res.StatusCode == http.StatusOK
 			if sse {
 				ok = ok && completeStream(string(out), *chunks)
@@ -158,9 +166,32 @@ func run() bool {
 	fmt.Printf("%d streams peak: %6.1f MB\n", *streams, peak)
 	time.Sleep(time.Second)
 	fmt.Printf("after:           %6.1f MB\n", rss(cmd.Process.Pid))
+	if *recovery > time.Second {
+		time.Sleep(*recovery - time.Second)
+		fmt.Printf("after %v: %6.1f MB\n", *recovery, rss(cmd.Process.Pid))
+	}
 	fmt.Printf("upstream max concurrency: %d\n", maxActive.Load())
-	fmt.Printf("complete: %d/%d\n", complete.Load(), *streams)
-	return int(complete.Load()) == *streams
+	accepted := *streams - int(rejected.Load())
+	fmt.Printf("accepted: %d, rejected: %d\n", accepted, rejected.Load())
+	fmt.Printf("complete: %d/%d\n", complete.Load(), accepted)
+	return int(complete.Load()) == accepted
+}
+
+// configYAML returns the configuration of gollmd, with extra appended.
+func configYAML(upstreamURL, extra string) string {
+	yaml := fmt.Sprintf("providers:\n  fake: {base_url: %s}\n", upstreamURL)
+	if extra != "" {
+		yaml += extra + "\n"
+	}
+	return yaml
+}
+
+// busy reports whether a response is the 503 gateway_busy refusal of
+// server.max_concurrent.
+func busy(status int, out []byte) bool {
+	var e struct{ Error struct{ Code string } }
+	return status == http.StatusServiceUnavailable && json.Unmarshal(out, &e) == nil &&
+		e.Error.Code == "gateway_busy"
 }
 
 // completeStream reports whether out is exactly chunks events followed by the
