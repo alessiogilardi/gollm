@@ -26,25 +26,52 @@ func (t *tailBuffer) add(p []byte) {
 	}
 }
 
-// usage returns the token counts of the last non-null "usage" object, or zeros.
-// Quotes inside the generated text are escaped in JSON, so the pattern cannot
-// match the content.
-func (t *tailBuffer) usage() (prompt, completion int64) {
+// usageResult holds the token counts of a response. A count is zero also when it
+// is unknown: the Known fields tell the two cases apart.
+type usageResult struct {
+	Prompt, Completion           int64
+	PromptKnown, CompletionKnown bool
+	Found                        bool // there is a "usage" object, even an empty one
+}
+
+// state is "reported" with both counts, "partial" with a "usage" object that
+// lacks one or both, and "missing" without an object.
+func (u usageResult) state() string {
+	switch {
+	case u.PromptKnown && u.CompletionKnown:
+		return "reported"
+	case u.Found:
+		return "partial"
+	}
+	return "missing"
+}
+
+// usage returns the content of the last non-null "usage" object. Quotes inside
+// the generated text are escaped in JSON, so the pattern cannot match the
+// content.
+func (t *tailBuffer) usage() (result usageResult) {
 	rest := t.b
 	for {
 		i := bytes.LastIndex(rest, []byte(`"usage"`))
 		if i < 0 {
-			return 0, 0
+			return result
 		}
 		value, found := bytes.CutPrefix(bytes.TrimSpace(rest[i+len(`"usage"`):]), []byte(":"))
 		if found {
 			var u *struct {
-				Prompt     int64 `json:"prompt_tokens"`
-				Completion int64 `json:"completion_tokens"`
+				Prompt     *int64 `json:"prompt_tokens"`
+				Completion *int64 `json:"completion_tokens"`
 			}
 			// Decode stops at the end of the object and ignores what follows.
 			if json.NewDecoder(bytes.NewReader(value)).Decode(&u) == nil && u != nil {
-				return u.Prompt, u.Completion
+				result.Found = true
+				if u.Prompt != nil {
+					result.Prompt, result.PromptKnown = *u.Prompt, true
+				}
+				if u.Completion != nil {
+					result.Completion, result.CompletionKnown = *u.Completion, true
+				}
+				return result
 			}
 		}
 		rest = rest[:i]

@@ -991,3 +991,50 @@ func TestStreamErrorAtBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageKnown(t *testing.T) {
+	const full = `"usage":{"prompt_tokens":3,"completion_tokens":5}`
+	// Events without "usage", enough to push what came before out of the tail.
+	long := strings.Repeat(`data: {"choices":[{"delta":{"content":"`+strings.Repeat("a", 1000)+`"}}]}`+"\n\n", 40)
+	for _, tc := range []struct {
+		name, usage        string
+		prompt, completion int64
+		state              string
+		split              bool // the response arrives in two chunks, cut inside usage
+		followed           bool // more than the tail follows
+	}{
+		{name: "both", usage: full, prompt: 3, completion: 5, state: "reported"},
+		{name: "zeros", usage: `"usage":{"prompt_tokens":0,"completion_tokens":0}`, state: "reported"},
+		{name: "prompt only", usage: `"usage":{"prompt_tokens":4}`, prompt: 4, state: "partial"},
+		{name: "empty", usage: `"usage":{}`, state: "partial"},
+		{name: "null", usage: `"usage":null`, state: "missing"},
+		{name: "none", usage: `"id":"x"`, state: "missing"},
+		{name: "split", usage: full, prompt: 3, completion: 5, state: "reported", split: true},
+		{name: "outside the tail", usage: full, state: "missing", followed: true},
+	} {
+		object := `{"choices":[],` + tc.usage + `}`
+		for form, body := range map[string]string{
+			"json": object,
+			"sse":  "data: " + object + "\n\ndata: [DONE]\n\n",
+		} {
+			t.Run(tc.name+"/"+form, func(t *testing.T) {
+				if tc.followed {
+					body += long
+				}
+				var tb tailBuffer
+				if tc.split {
+					i := strings.Index(body, "prompt_tokens")
+					tb.add([]byte(body[:i]))
+					tb.add([]byte(body[i:]))
+				} else {
+					tb.add([]byte(body))
+				}
+				u := tb.usage()
+				if u.Prompt != tc.prompt || u.Completion != tc.completion || u.state() != tc.state {
+					t.Errorf("usage = %d, %d, %q; want %d, %d, %q",
+						u.Prompt, u.Completion, u.state(), tc.prompt, tc.completion, tc.state)
+				}
+			})
+		}
+	}
+}

@@ -442,7 +442,10 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	}
 
 	attempt.Status = res.StatusCode
-	attempt.PromptTokens, attempt.CompletionTokens = tail.usage()
+	usage := tail.usage()
+	attempt.PromptTokens, attempt.CompletionTokens = usage.Prompt, usage.Completion
+	attempt.PromptKnown, attempt.CompletionKnown = usage.PromptKnown, usage.CompletionKnown
+	attempt.UsageState = usage.state()
 	attempt.Latency = time.Since(attempt.Time)
 	if upstreamErr != nil && r.Context().Err() == nil {
 		attempt.Error = "stream interrupted"
