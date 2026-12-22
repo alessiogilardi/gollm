@@ -159,7 +159,7 @@ func (r *Registry) cover(a Attempt) {
 		return
 	}
 	mode := "json"
-	if a.Stream {
+	if a.SSE {
 		mode = "sse"
 	}
 	c := r.coverage[mode]

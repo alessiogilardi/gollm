@@ -562,7 +562,7 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		}
 	}
 
-	attempt.Status = res.StatusCode
+	attempt.Status, attempt.SSE = res.StatusCode, isSSE(res.Header)
 	usage := tail.usage()
 	attempt.PromptTokens, attempt.CompletionTokens = usage.Prompt, usage.Completion
 	attempt.PromptKnown, attempt.CompletionKnown = usage.PromptKnown, usage.CompletionKnown

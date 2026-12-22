@@ -40,6 +40,9 @@ type Attempt struct {
 	PromptKnown      bool          `json:"prompt_known"`
 	CompletionKnown  bool          `json:"completion_known"`
 	UsageState       string        `json:"usage"` // "reported", "partial" or "missing"
+	// SSE: the response was a stream of server-sent events. It keys the usage
+	// coverage, since a provider can answer JSON to a streaming request.
+	SSE bool `json:"-"`
 }
 
 // Target is the aggregate of one provider and model.

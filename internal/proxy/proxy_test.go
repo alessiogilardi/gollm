@@ -1369,3 +1369,20 @@ func TestHalfClosedUploadGetsBadBody(t *testing.T) {
 		t.Errorf("request = %+v", rec)
 	}
 }
+
+// A provider that ignores "stream": true answers JSON: its usage counts as
+// JSON coverage, while the attempt keeps the client's stream flag.
+func TestCoverageFollowsResponseFormat(t *testing.T) {
+	g := start(t, "", true, fake(t, status(200, okBody)))
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if !rec.Attempts[0].Stream {
+		t.Errorf("attempt = %+v", rec.Attempts[0])
+	}
+	cov := g.reg.Snapshot().Service.Coverage
+	if cov["json"].Total != 1 || cov["sse"].Total != 0 {
+		t.Errorf("coverage = %+v", cov)
+	}
+}

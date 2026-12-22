@@ -111,9 +111,16 @@ func TestCoverage(t *testing.T) {
 		t.Errorf("coverage = %+v", got)
 	}
 
-	r.Record(Attempt{Provider: "a", Model: "m", Status: 200, Stream: true, UsageState: "reported"})
+	r.Record(Attempt{Provider: "a", Model: "m", Status: 200, Stream: true, SSE: true, UsageState: "reported"})
 	got = r.Snapshot().Service.Coverage
 	if got["sse"] != (Coverage{Reported: 1, Total: 1}) || got["json"].Total != 2 {
+		t.Errorf("coverage = %+v", got)
+	}
+
+	// The response format decides, not the client's stream flag.
+	r.Record(Attempt{Provider: "a", Model: "m", Status: 200, Stream: true, UsageState: "reported"})
+	got = r.Snapshot().Service.Coverage
+	if got["sse"].Total != 1 || got["json"] != (Coverage{Reported: 2, Total: 3}) {
 		t.Errorf("coverage = %+v", got)
 	}
 }
