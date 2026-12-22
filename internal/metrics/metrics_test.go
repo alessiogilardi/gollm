@@ -169,12 +169,14 @@ func TestAliasCardinalityIsBounded(t *testing.T) {
 	}
 }
 
-func TestMetricsCooldownNeverShrinks(t *testing.T) {
+// last_cooldown_until is the latest cooldown recorded, even a shorter one: the
+// expiry in force is the router's, in cooldown_until.
+func TestMetricsCooldownKeepsLatest(t *testing.T) {
 	r := New()
 	r.Cooldown("a", "m", time.Unix(200, 0))
 	r.Cooldown("a", "m", time.Unix(100, 0))
 	got := r.Snapshot().Targets[0].CooldownUntil
-	if got == nil || !got.Equal(time.Unix(200, 0)) {
-		t.Errorf("cooldown = %v, want the longer one", got)
+	if got == nil || !got.Equal(time.Unix(100, 0)) {
+		t.Errorf("cooldown = %v, want the latest one", got)
 	}
 }

@@ -174,14 +174,11 @@ func (r *Registry) Record(a Attempt) {
 	r.cover(a)
 }
 
-// Cooldown remembers the last cooldown of a target. Like the router, it never
-// shortens one.
+// Cooldown remembers the last cooldown of a target.
 func (r *Registry) Cooldown(provider, model string, until time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c := r.target(provider, model); c.CooldownUntil == nil || until.After(*c.CooldownUntil) {
-		c.CooldownUntil = &until
-	}
+	r.target(provider, model).CooldownUntil = &until
 }
 
 // Snapshot returns a copy of the current data, targets sorted by name.
@@ -304,7 +301,7 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 		sample("gollm_tokens_total", t, `,type="completion"`, float64(t.CompletionTokens))
 	}
 
-	header("gollm_cooldown_until_timestamp_seconds", "gauge", "Furthest cooldown expiry recorded.")
+	header("gollm_cooldown_until_timestamp_seconds", "gauge", "End of the last cooldown.")
 	for _, t := range targets {
 		if t.CooldownUntil != nil {
 			sample("gollm_cooldown_until_timestamp_seconds", t, "", float64(t.CooldownUntil.Unix()))
