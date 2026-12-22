@@ -162,7 +162,9 @@ strategia e cooldown il gateway toglie le destinazioni che non possono servire l
 
 Il controllo avviene solo se almeno una destinazione dell'alias dichiara `unsupported`; per gli
 altri alias e per i nomi `provider/modello` il corpo non viene esaminato. Il cooldown e
-`when_all_cooling` considerano solo le destinazioni compatibili. Se non ne resta nessuna, il
+`when_all_cooling` considerano solo le destinazioni compatibili. Con `round-robin` le destinazioni
+compatibili si alternano, e le richieste con esigenze diverse (immagini, tools, entrambe, nessuna)
+hanno turni separati, così una non sbilancia l'altra. Se non ne resta nessuna, il
 gateway risponde `400` con codice `no_compatible_target` (`invalid_request_error`), senza chiamare
 nessun provider. Un alias vincolato (`priority` senza failover) con la prima destinazione
 incompatibile risponde `no_compatible_target`: non passa alla seconda.
