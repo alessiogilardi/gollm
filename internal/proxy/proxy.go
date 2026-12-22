@@ -585,7 +585,7 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		rec.Outcome = metrics.OutcomeSuccess
 	default:
 		// A client error the other targets would repeat, forwarded as it is.
-		rec.Outcome = metrics.OutcomeUpstreamError
+		attempt.Class, rec.Outcome = "http_4xx", metrics.OutcomeUpstreamError
 	}
 	p.addAttempt(rec, attempt)
 }

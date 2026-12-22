@@ -1243,6 +1243,31 @@ func TestNoUpstreamIDOnGatewayError(t *testing.T) {
 	}
 }
 
+// A 4xx that goes back to the client is a failed attempt: it has a class.
+func TestForwardedClientErrorClass(t *testing.T) {
+	g := start(t, "", true, fake(t, status(400, `{"error":"bad"}`)), fake(t, status(200, okBody)))
+	if res, body := g.post(t, req); res.StatusCode != 400 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeUpstreamError || len(rec.Attempts) != 1 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if a := rec.Attempts[0]; a.Class != "http_4xx" || a.Status != 400 || a.Error != "" {
+		t.Errorf("attempt = %+v", a)
+	}
+	snap := g.reg.Snapshot()
+	if got := snap.Targets[0].Errors; got != 1 {
+		t.Errorf("errors = %d", got)
+	}
+	if c := snap.Service.Coverage["json"]; c.Total != 0 {
+		t.Errorf("an error status must stay out of the coverage: %+v", c)
+	}
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("a client error must not cool the target down")
+	}
+}
+
 // An error event already forwarded counts even if the client then leaves.
 func TestStreamErrorThenClientLeaves(t *testing.T) {
 	const body = `data: {"choices":[]}` + "\n\n" + errorEvent
