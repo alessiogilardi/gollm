@@ -105,8 +105,8 @@ aliases:
 |---|---|---|
 | `server.api_key_env` | nessuno | Variabile con la chiave richiesta su `/v1/*`. Se è indicata ma vuota, il gateway non parte. |
 | `server.max_body_bytes` | 10 MiB | Oltre questa soglia risponde 413. |
-| `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. Questo rifiuto, come il 401 della chiave errata, arriva anche a un client che sta ancora inviando il corpo: chiude la connessione. |
-| `server.body_timeout` | `30s` | Tempo massimo per ricevere il corpo della richiesta, da quando è ammessa. Allo scadere risponde 408 `body_timeout` e libera il posto. Deve essere positivo. |
+| `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. Questo rifiuto, come il 401 della chiave errata, arriva subito anche a un client che sta ancora inviando il corpo; se la richiesta ha un corpo, la risposta chiude la connessione. |
+| `server.body_timeout` | `30s` | Tempo massimo per ricevere il corpo della richiesta, da quando è ammessa. Allo scadere risponde 408 `body_timeout`, chiude la connessione e libera il posto. Deve essere positivo. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
 | `timeouts.first_data` | `30s` | Attesa dopo gli header fino al primo dato: in una risposta SSE (`text/event-stream`) il primo evento `data:`, altrimenti il primo byte del corpo, anche nelle risposte non in streaming. Deve essere positivo. |
@@ -241,17 +241,40 @@ sudo systemctl daemon-reload && sudo systemctl enable --now gollmd
 
 ## Consumo di memoria
 
-Misurato su macOS arm64 (RSS) con 50 stream concorrenti contro un finto upstream:
+Misurato su macOS arm64 (RSS, mediana di 5 esecuzioni) con 50 stream concorrenti contro un finto
+upstream:
 
 | Scenario | RSS |
 |---|---|
 | A riposo | 12 MB |
 | 50 stream, prompt da 4 KB | 27 MB |
-| 50 stream, prompt da 200 KB | 55–58 MB |
+| 50 stream, prompt da 200 KB | 55 MB (52–56) |
+| 50 stream, prompt da 200 KB, `GOMEMLIMIT=48MiB` | 52 MB (51–52) |
+| 50 stream, prompt da 200 KB, `GOGC=50` | 50 MB (50–52) |
+| 50 stream, prompt da 200 KB, `GOGC=20` | 47 MB (46–47) |
 
 L'obiettivo di 30 MB è rispettato con prompt normali, **non** con 50 prompt molto grandi insieme,
-perché le richieste passano per la memoria per essere riscritte. `GOGC=20` porta l'ultimo caso a
-circa 47 MB, al prezzo di più CPU. I valori su Linux ARM saranno diversi: rimisura sul Pi.
+perché le richieste passano per la memoria per essere riscritte. La fase 3 ha ridotto le copie del
+corpo (−39% di byte allocati per una richiesta da 200 KB con due tentativi), ma il picco da
+200 KB resta sopra i 50 MB senza impostazioni del runtime: i dettagli sono in
+[`docs/misure/baseline.md`](docs/misure/baseline.md).
+
+Due variabili d'ambiente del runtime Go scambiano memoria con CPU. Con 50 client e prompt da
+200 KB, rispetto al default, la CPU del gateway sale così:
+
+- `GOGC` (default 100) fa lavorare il GC più spesso: `GOGC=50` costa circa il 14% di CPU in più,
+  `GOGC=20` circa il 53%. Vale sempre, anche quando la memoria è lontana dal limite.
+- `GOMEMLIMIT` è un limite morbido: il GC lavora di più solo quando l'heap gli si avvicina, quindi
+  a carico normale costa poco (nella stessa prova la CPU non cambia). Non è un tetto: la RSS
+  comprende anche stack e memoria non ancora restituita al sistema, e può superarlo.
+
+`deploy/gollmd.service` imposta `GOMEMLIMIT=48MiB` come protezione per il Pi (1 GB di RAM): sotto
+un picco il GC lavora di più invece di lasciar crescere il gateway fino a `MemoryMax`. Non serve a far rientrare la misura nei 50 MB: le soglie si verificano senza. Sul Pi
+lascia `GOGC` al default; abbassalo (`Environment=GOGC=50` nel servizio) solo se la memoria conta
+più della CPU, e insieme a `server.max_concurrent`, che è il modo più efficace di limitare il
+picco: con 50 prompt da 1 MB la RSS arriva a 163 MB senza limite e a 54 MB con
+`max_concurrent: 10`. Dopo un picco la RSS scende lentamente: 30 secondi dopo la prova non è
+ancora calata. I valori su Linux ARM saranno diversi: rimisura sul Pi.
 
 ```sh
 GOOS=linux GOARCH=arm64 go build -o dist/memtest ./tools/memtest   # poi copialo sul Pi
@@ -259,7 +282,14 @@ GOOS=linux GOARCH=arm64 go build -o dist/memtest ./tools/memtest   # poi copialo
 ```
 
 `memtest` misura anche le risposte non in streaming (`-mode json`, il default è `sse`) ed esce con
-codice 1 se non tutte le risposte sono complete.
+codice 1 se una risposta accettata non è completa. `-extra-yaml` aggiunge testo alla configurazione
+generata, come in `loadtest`; i 503 `gateway_busy` contano come rifiutati, non come errori.
+`-recover 30s` misura la RSS anche 30 secondi dopo la prova. La prova di pressione:
+
+```sh
+./memtest -bin /usr/local/bin/gollmd -prompt 1048576 -recover 30s \
+  -extra-yaml 'server: {max_body_bytes: 4194304, max_concurrent: 10}'
+```
 
 `tools/loadtest` misura richieste/s, latenze e ritardo aggiunto dal gateway rispetto
 all'accesso diretto a un finto upstream: `go run ./tools/loadtest -bin dist/gollmd`. Le opzioni
