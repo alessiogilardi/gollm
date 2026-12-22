@@ -169,7 +169,9 @@ func reject(w http.ResponseWriter, rec *metrics.Request, bad rejection) {
 
 // parseRequest reads the body. On a bad one it answers, notes the refusal in
 // the request carried by the context and returns false. A client that left
-// during the upload is no bad request: it is noted as canceled, with no answer.
+// during the upload is no bad request: it is noted as canceled. It still gets
+// the refusal, since one that only closed its write side can read it, and an
+// empty handler would answer 200.
 func parseRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, bool) {
 	req, bad := decodeRequest(w, r, limit)
 	if bad == nil {
@@ -177,8 +179,11 @@ func parseRequest(w http.ResponseWriter, r *http.Request, limit int64) (request,
 	}
 	rec := metrics.RequestFrom(r.Context())
 	if bad.code == "bad_body" && r.Context().Err() != nil {
+		WriteError(w, bad.status, "invalid_request_error", bad.code, bad.message)
 		if rec != nil {
-			rec.Outcome = metrics.OutcomeCanceled
+			// The status written, as for a canceled relay; no reason, since
+			// the gateway refused nothing.
+			rec.Outcome, rec.Status = metrics.OutcomeCanceled, bad.status
 		}
 		return req, false
 	}

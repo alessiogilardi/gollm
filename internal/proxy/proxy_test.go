@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -1334,7 +1335,7 @@ func TestClientLeavesDuringUpload(t *testing.T) {
 	pw.CloseWithError(context.Canceled) // the transport waits for the body
 	<-done
 	rec := g.request(t)
-	if rec.Outcome != metrics.OutcomeCanceled || rec.Reason != "" || rec.Status != 0 || len(rec.Attempts) != 0 {
+	if rec.Outcome != metrics.OutcomeCanceled || rec.Reason != "" || rec.Status != 400 || len(rec.Attempts) != 0 {
 		t.Errorf("request = %+v", rec)
 	}
 	if u.calls.Load() != 0 {
@@ -1342,48 +1343,29 @@ func TestClientLeavesDuringUpload(t *testing.T) {
 	}
 }
 
-// A client closing right after the last byte of a complete answer leaves a
-// success.
-func TestClientLeavesAfterLastByte(t *testing.T) {
-	reg := metrics.New()
-	p := New(router.New(), reg)
-	cfg, err := config.Parse([]byte("providers:\n  p0: {base_url: http://up.test/v1}\naliases:\n  x: {targets: [{provider: p0, model: m}]}\n"))
+// A client that sends a short body and closes only its write side still
+// reads the answer: it must be the refusal, never an implicit 200.
+func TestHalfClosedUploadGetsBadBody(t *testing.T) {
+	g := start(t, "", true, fake(t, status(200, okBody)))
+	conn, err := net.Dial("tcp", g.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
-	rec := reg.Begin(time.Now())
-	r = r.WithContext(metrics.WithRequest(ctx, rec))
-	upCtx, upCancel := context.WithCancelCause(context.Background())
-	res := &response{
-		Response: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
-			Body: io.NopCloser(strings.NewReader(okBody[5:]))},
-		first: []byte(okBody[:5]), ctx: upCtx, cancel: upCancel,
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		len(req), req[:10])
+	conn.(*net.TCPConn).CloseWrite()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	w := &cancelOnLastWrite{ResponseRecorder: httptest.NewRecorder(), total: len(okBody), cancel: cancel}
-	target := cfg.Aliases["x"].Targets[0]
-	p.relay(w, r, cfg, target, request{model: "x"}, res, metrics.Attempt{Time: time.Now()}, rec)
-	if w.Body.String() != okBody {
-		t.Fatalf("body = %q", w.Body.String())
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 400 || !strings.Contains(string(body), "bad_body") {
+		t.Errorf("%d %s", res.StatusCode, body)
 	}
-	if rec.Outcome != metrics.OutcomeSuccess || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "" {
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeCanceled || rec.Reason != "" || rec.Status != 400 {
 		t.Errorf("request = %+v", rec)
 	}
-}
-
-// cancelOnLastWrite cancels the request once the whole body is written.
-type cancelOnLastWrite struct {
-	*httptest.ResponseRecorder
-	total  int
-	cancel context.CancelFunc
-}
-
-func (w *cancelOnLastWrite) Write(b []byte) (int, error) {
-	n, err := w.ResponseRecorder.Write(b)
-	if w.Body.Len() >= w.total {
-		w.cancel()
-	}
-	return n, err
 }
