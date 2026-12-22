@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## v0.2.0 (2026-12-22)
+
+### Features
+
+- ✨ Show the service summary and expandable requests in the dashboard ([`fa924b0`](https://github.com/alessiogilardi/gollm/commit/fa924b01009bf9d451c5ad3e1bafcf04c01cf455))
+- ✨ Add --access-log with one line per logical request ([`fea77fb`](https://github.com/alessiogilardi/gollm/commit/fea77fb8f936039b0ce0ab5246d2adda905fc9d4))
+- ✨ Export client requests, failovers, inflight and usage coverage to Prometheus ([`cffba78`](https://github.com/alessiogilardi/gollm/commit/cffba787224d39f4a3890ea066815cbdb62741e6))
+- ✨ Track every chat request from before authentication and return X-Request-ID ([`a764d94`](https://github.com/alessiogilardi/gollm/commit/a764d94eded73d3e8f69f0d45a8a5588e0980874))
+- ✨ Attach attempts, outcome and upstream IDs to each logical request ([`bde0898`](https://github.com/alessiogilardi/gollm/commit/bde08985df5c235cd787b409ac935ee60a6621bd))
+- ✨ Tell reported token counts apart from missing ones ([`3eeaf35`](https://github.com/alessiogilardi/gollm/commit/3eeaf3551ba49df9c1a1658f718c23eb6a121909))
+- ✨ Model logical requests with outcomes, failovers and usage coverage ([`6d0fcee`](https://github.com/alessiogilardi/gollm/commit/6d0fcee56ac7dbdec85f29d995926f09ffe70f71))
+
+### Bug Fixes
+
+- 🐛 Copy the capped upstream ID so the long header is freed ([`673c0e4`](https://github.com/alessiogilardi/gollm/commit/673c0e4066d83f3ff1863ac80919e917213d16c6))
+- 🐛 Cap the stored upstream request ID ([`6aaea51`](https://github.com/alessiogilardi/gollm/commit/6aaea51b16e7e61f5e70f351b1425ed343babf69))
+- 🐛 Treat a failed flush as the client leaving ([`4746759`](https://github.com/alessiogilardi/gollm/commit/4746759938214fdb435ee346d88191627b1d790b))
+- 🐛 Key the usage coverage by the response format ([`9b2a07e`](https://github.com/alessiogilardi/gollm/commit/9b2a07e138fd7dd01f3ff8d3d42a0fe4b59e74a8))
+- 🐛 Answer 400 to a client that half-closes during the upload ([`ccc6ad1`](https://github.com/alessiogilardi/gollm/commit/ccc6ad14d5b6611b3d236a7a64807f8b3cbf3aae))
+- 🐛 Record a handler panic as interrupted, not success ([`075232a`](https://github.com/alessiogilardi/gollm/commit/075232a82ee56a1fc65111466a9f90e6c2cd8839))
+- 🐛 Note the first byte only once a write gets it through ([`2116710`](https://github.com/alessiogilardi/gollm/commit/21167109963500a1101703a3568fc6e7854f0a5b))
+- 🐛 Keep a complete answer a success when the client closes after it ([`1bcf551`](https://github.com/alessiogilardi/gollm/commit/1bcf551dc837ee40ef5809f0e98f4ba10253274b))
+- 🐛 Record a client leaving during the upload as canceled ([`6ce344f`](https://github.com/alessiogilardi/gollm/commit/6ce344fb39d97113f7a1442f3f50c799f652cbaa))
+- 🐛 Class forwarded 4xx errors as http_4xx ([`c16b15f`](https://github.com/alessiogilardi/gollm/commit/c16b15f6a5cd44508f1abe1e3aa2e3dfb335f105))
+- 🐛 Keep the 413 connection close behind the tracking writer and record the 401 reason ([`e1d2fb9`](https://github.com/alessiogilardi/gollm/commit/e1d2fb9c6be31a8866aa6d7306be417151706f75))
+- 🐛 Keep the stream error cooldown when the client leaves ([`32034af`](https://github.com/alessiogilardi/gollm/commit/32034af0f7c23da173027051f115dcf10a18529c))
+
 ## v0.1.0 (2026-12-22)
 
 ### Breaking Changes
