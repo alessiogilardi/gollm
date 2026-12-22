@@ -38,6 +38,9 @@ providers:
   openrouter:
     base_url: https://openrouter.ai/api/v1
     api_key_env: OPENROUTER_API_KEY
+    # Same fields as "timeouts" above, for this provider only; the ones left
+    # out are inherited. "idle: 0s" turns the idle timer off here.
+    # timeouts: {first_data: 90s}
 
 aliases:
   fast:

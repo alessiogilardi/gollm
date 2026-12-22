@@ -114,6 +114,7 @@ aliases:
 | `cooldown.rate_limit` | `60s` | Dopo un 429 senza `Retry-After`. |
 | `cooldown.error` | `15s` | Dopo errore di rete, timeout (compreso `idle timeout`), 5xx, un errore dentro una risposta 200 (`upstream stream error`) o `no data before limit`. `0s` lo disattiva. |
 | `providers.*.include_usage` | `false` | Aggiunge `stream_options.include_usage` alle richieste in streaming. |
+| `providers.*.timeouts` | assente | Gli stessi campi di `timeouts`, solo per quel provider: ogni campo assente eredita quello globale, con le stesse regole; `idle: 0s` esplicito spegne l'idle per quel provider. Esempio: `timeouts: {first_data: 90s}`. |
 
 I campi sconosciuti sono un errore, così un refuso non passa inosservato. I nomi di alias e
 provider non possono contenere `/`. Un nome di modello che non è un alias configurato (passthrough
