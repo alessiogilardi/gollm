@@ -108,12 +108,20 @@ function attemptList(r, open) {
   return details;
 }
 
+// The short ID shows, the full one is in the tooltip, to search the logs.
+function shortID(id) {
+  const el = document.createElement("span");
+  el.textContent = id.slice(0, 8);
+  el.title = id;
+  return el;
+}
+
 function requestTable(requests) {
   const open = new Set([...$("requests").querySelectorAll("details[open]")].map(d => d.dataset.id));
   table("requests",
     ["ora", "ID", "alias", "esito", "stato", "durata", "primo byte", "token in/out", "tentativi"],
     requests.map(r => ({ cls: outcomeClass[r.outcome], cells: [
-      time(r.time), r.id.slice(0, 8), r.alias || "-",
+      time(r.time), shortID(r.id), r.alias || "-",
       (outcomes[r.outcome] || r.outcome) + (r.reason ? " (" + r.reason + ")" : ""),
       r.status || "-", r.duration_ms + " ms",
       r.first_byte_ms === null ? "-" : r.first_byte_ms + " ms",
