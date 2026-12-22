@@ -408,20 +408,23 @@ func TestIsSSE(t *testing.T) {
 	}
 }
 
-func TestHasData(t *testing.T) {
+func TestDataLine(t *testing.T) {
 	for in, want := range map[string]bool{
 		"": false, ": ping\n\n": false, "\n\r\n": false, "data: {}\n": true,
 		": ping\n\ndata: x\n": true, "da": false, "event: x\ndata: y\n": true,
 		": hb\rdata: x": true, ": hb\r\ndata: x": true, "\uFEFFdata: x": true, "\uFEFF: c\ndata: x": true,
 		"\uFEFF": false, ": c\n\uFEFFdata: x": false,
 	} {
-		if hasData([]byte(in), true) != want {
+		if (dataLine([]byte(in), true) >= 0) != want {
 			t.Errorf("%q", in)
 		}
 	}
 	// A BOM is ignored only at the start of the stream.
-	if hasData([]byte("\uFEFFdata: x"), false) {
+	if dataLine([]byte("\uFEFFdata: x"), false) >= 0 {
 		t.Error("BOM in the middle of the stream")
+	}
+	if i := dataLine([]byte("\uFEFF: c\r\ndata: x"), true); i != 8 {
+		t.Errorf("offset = %d, want 8", i)
 	}
 }
 
@@ -546,6 +549,43 @@ func TestHeldCommentsLimit(t *testing.T) {
 	}), "no data before limit")
 	if g.rt.Remaining(firstTarget) == 0 {
 		t.Error("a flood of comments must cool the target down")
+	}
+}
+
+// The hold limit depends on where the first data line starts, not on how the
+// bytes are split into reads: the preamble may be up to maxHeldBytes long.
+func TestHeldCommentsLimitByPosition(t *testing.T) {
+	comment := ": " + strings.Repeat(".", 1021) + "\n" // 1 KiB
+	for lines, served := range map[int]bool{64: true, 66: false} {
+		preamble := strings.Repeat(comment, lines)
+		for _, parts := range [][]string{{preamble + "data: x\n\n"}, {preamble, "data: x\n\n"}, {preamble, "d", "ata: x\n\n"}} {
+			first := fake(t, sse(func(w io.Writer, flush func(), _ *http.Request) {
+				for i, p := range parts {
+					if i > 0 {
+						time.Sleep(10 * time.Millisecond)
+					}
+					io.WriteString(w, p)
+					flush()
+				}
+			}))
+			second := fake(t, status(200, okBody))
+			g := start(t, "", true, first, second)
+			res, body := g.post(t, streamReq)
+			if got := second.calls.Load() == 0; res.StatusCode != 200 || got != served {
+				t.Errorf("%d KiB in %d writes: %d, served by the first = %v", lines, len(parts), res.StatusCode, got)
+				continue
+			}
+			if served && body != strings.Join(parts, "") {
+				t.Errorf("%d KiB in %d writes: body of %d bytes", lines, len(parts), len(body))
+			}
+			if !served {
+				for _, a := range g.reg.Snapshot().Recent {
+					if a.Provider == "p0" && a.Error != "no data before limit" {
+						t.Errorf("%d KiB in %d writes: error = %q", lines, len(parts), a.Error)
+					}
+				}
+			}
+		}
 	}
 }
 

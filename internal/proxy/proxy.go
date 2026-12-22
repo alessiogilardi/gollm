@@ -26,7 +26,7 @@ import (
 const (
 	bufferSize = 8 << 10
 	// maxHeldBytes bounds what is held back while a stream has sent only
-	// comments and blank lines.
+	// comments and blank lines: the first data line must start within it.
 	maxHeldBytes = 64 << 10
 )
 
@@ -234,18 +234,24 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	events := ok && isSSE(res.Header)
 	timer = time.AfterFunc(cfg.Timeouts.FirstData, func() { cancel(errFirstDataTimeout) })
 	buf := make([]byte, bufferSize)
-	n, line, found := 0, 0, false // line: start of the last incomplete line
+	n, line, found, limit := 0, 0, false, false // line: start of the last incomplete line
 	for {
 		var m int
 		m, err = res.Body.Read(buf[n:])
 		n += m
-		if events {
-			found = hasData(buf[line:n], line == 0)
-			line += lineStart(buf[line:n])
-		} else {
+		if !events {
 			found = n > 0
+		} else {
+			// The limit is on where the first data line starts, so the outcome
+			// does not depend on how the bytes were split into reads. Once
+			// len("data:") bytes past the limit are in, every line that starts
+			// within it can be told apart.
+			i := dataLine(buf[line:n], line == 0)
+			found = i >= 0 && line+i <= maxHeldBytes
+			line += lineStart(buf[line:n])
+			limit = !found && (i >= 0 || line > maxHeldBytes || n >= maxHeldBytes+len(dataField))
 		}
-		if found || err != nil || n > maxHeldBytes {
+		if found || limit || err != nil {
 			break
 		}
 		if n == len(buf) {
@@ -259,7 +265,7 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		// cancelled, even if some data arrived in the meantime.
 		fail.reason, fail.timeout = errFirstDataTimeout.Error(), true
 	case found:
-	case err == nil:
+	case limit:
 		fail.reason = "no data before limit"
 	case !errors.Is(err, io.EOF):
 		fail.reason = "connection lost before the first byte: " + err.Error()
@@ -290,16 +296,28 @@ func isSSE(h http.Header) bool {
 // bom is the UTF-8 byte order mark, which SSE allows at the start of a stream.
 var bom = []byte("\uFEFF")
 
-// hasData reports whether b, which starts at the beginning of a line, has a
-// "data:" line. The line does not need to be complete. In SSE a line ends at
-// CR, LF or CRLF; start says that b is the start of the stream, where a BOM
-// is ignored.
-func hasData(b []byte, start bool) bool {
-	if start {
-		b = bytes.TrimPrefix(b, bom)
+var dataField = []byte("data:")
+
+// dataLine returns the offset in b of the first "data:" line, or -1. b starts
+// at the beginning of a line, and the line does not need to be complete. In
+// SSE a line ends at CR, LF or CRLF; start says that b is the start of the
+// stream, where a BOM is ignored.
+func dataLine(b []byte, start bool) int {
+	i := 0
+	if start && bytes.HasPrefix(b, bom) {
+		i = len(bom)
 	}
-	return bytes.HasPrefix(b, []byte("data:")) ||
-		bytes.Contains(b, []byte("\ndata:")) || bytes.Contains(b, []byte("\rdata:"))
+	for i < len(b) {
+		if bytes.HasPrefix(b[i:], dataField) {
+			return i
+		}
+		j := bytes.IndexAny(b[i:], "\r\n")
+		if j < 0 {
+			break
+		}
+		i += j + 1
+	}
+	return -1
 }
 
 // lineStart returns the offset in b where its last line starts: after the
