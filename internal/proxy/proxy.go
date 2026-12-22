@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -127,9 +128,11 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 			failures = append(failures, *fail)
 			continue
 		}
-		// Nothing past this point reads the body: drop the references so the
-		// request can be freed while a long answer streams.
-		req.fields, cache, res.Request = nil, bodyCache{}, nil
+		// Nothing past this point reads the body. The transport keeps the
+		// outgoing request until the response ends, so only releasing the
+		// encoded body frees it while a long answer streams: see heldBody.
+		cache.held.release()
+		req.fields, cache = nil, bodyCache{}
 		p.relay(w, r, cfg, target, req, res, attempt, rec)
 		return
 	}
@@ -356,7 +359,75 @@ func retriable(status int) bool {
 type bodyCache struct {
 	model string
 	usage bool // stream_options added
-	body  []byte
+	held  *heldBody
+}
+
+var errBodyReleased = errors.New("request body already released")
+
+// heldBody is an encoded request body that can be let go of while the
+// transport still holds the request: net/http keeps the outgoing request,
+// with its Body and GetBody, until the response body ends. The transport
+// reads the bytes only through bodyReaders, and each drops them once read.
+type heldBody struct {
+	size int64 // fixed: the Content-Length
+	mu   sync.Mutex
+	b    []byte
+}
+
+func newHeldBody(b []byte) *heldBody { return &heldBody{size: int64(len(b)), b: b} }
+
+// open returns a new reader over the body. It is also the request's GetBody,
+// which the transport uses to send the body again on a retry or a redirect;
+// those only happen before a response is chosen, so before release.
+func (h *heldBody) open() (io.ReadCloser, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.b == nil {
+		return nil, errBodyReleased
+	}
+	return &bodyReader{b: h.b}, nil
+}
+
+// release lets go of the body. A reader still sending it keeps its own
+// reference until it reaches the end, so a write in progress is not cut.
+func (h *heldBody) release() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.b = nil
+	h.mu.Unlock()
+}
+
+// bodyReader reads a body once and drops it at the end or on Close. The
+// mutex is there because the transport may close the body from another
+// goroutine than the one writing it.
+type bodyReader struct {
+	mu  sync.Mutex
+	b   []byte
+	off int
+}
+
+func (r *bodyReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.off >= len(r.b) {
+		r.b = nil
+		return 0, io.EOF
+	}
+	n := copy(p, r.b[r.off:])
+	r.off += n
+	if r.off == len(r.b) {
+		r.b = nil // the next read finds off past the end: io.EOF
+	}
+	return n, nil
+}
+
+func (r *bodyReader) Close() error {
+	r.mu.Lock()
+	r.b = nil
+	r.mu.Unlock()
+	return nil
 }
 
 // send makes one attempt. It returns either a response or a failure. The body
@@ -375,18 +446,19 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	}
 	_, set := req.fields["stream_options"]
 	usage := provider.IncludeUsage && req.stream && !set
-	if cache.body == nil || cache.model != target.Model || cache.usage != usage {
+	if cache.held == nil || cache.model != target.Model || cache.usage != usage {
 		// The old body cannot be reused: let it go before encoding the new
 		// one, so the two are not alive together.
+		cache.held.release()
 		*cache = bodyCache{}
 		body, err := buildBody(req, target.Model, usage)
 		if err != nil {
 			fail.reason, fail.class = "cannot encode the request", "network"
 			return nil, fail
 		}
-		*cache = bodyCache{model: target.Model, usage: usage, body: body}
+		*cache = bodyCache{model: target.Model, usage: usage, held: newHeldBody(body)}
 	}
-	body := cache.body
+	held := cache.held
 
 	// This timer covers only the wait for the headers: it is stopped as soon as
 	// they arrive. The wait for the first data has its own, below.
@@ -398,8 +470,14 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	ctx, cancel := context.WithCancelCause(ctx)
 	timer := time.AfterFunc(timeout, func() { cancel(errHeaderTimeout) })
 
-	out, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.BaseURL+"/chat/completions", bytes.NewReader(body))
+	out, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.BaseURL+"/chat/completions", nil)
 	var res *http.Response
+	if err == nil {
+		// Not bytes.NewReader: the request would keep the bytes in its Body
+		// and GetBody for as long as the transport keeps the request.
+		out.Body, err = held.open()
+		out.GetBody, out.ContentLength = held.open, held.size
+	}
 	if err == nil {
 		out.Header.Set("Content-Type", "application/json")
 		if key != "" {

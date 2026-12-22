@@ -1928,3 +1928,148 @@ func TestPerProviderPhaseTimeouts(t *testing.T) {
 		}
 	})
 }
+
+// liveHeap returns the live heap after a full collection.
+func liveHeap() uint64 {
+	var m runtime.MemStats
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// The encoded body is not kept while the answer streams: the transport holds
+// the outgoing request until the response ends, so the body must not be
+// reachable from it.
+func TestEncodedBodyFreedDuringRelay(t *testing.T) {
+	const size = 16 << 20
+	release := make(chan struct{})
+	u := &upstream{Server: httptest.NewServer(sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, "data: {\"choices\":[]}\n\n")
+		flush()
+		<-release
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))}
+	t.Cleanup(u.Close)
+	g := start(t, "server: {max_body_bytes: 33554432}\n", false, u)
+	body := `{"model":"x","stream":true,"messages":[{"role":"user","content":"` + strings.Repeat("a", size) + `"}]}`
+
+	before := liveHeap()
+	res, err := http.Post(g.URL, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	line, err := bufio.NewReader(res.Body).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "data:") {
+		t.Fatalf("first line %q, %v", line, err)
+	}
+	// The gateway is now in relay, waiting for the next chunk.
+	during := liveHeap()
+	close(release)
+	grown := int64(during) - int64(before)
+	t.Logf("live heap grew by %.1f MiB", float64(grown)/(1<<20))
+	if grown > size/4 {
+		t.Errorf("live heap grew by %.1f MiB during the relay of a %d MiB prompt",
+			float64(grown)/(1<<20), size>>20)
+	}
+}
+
+// An upstream that answers before reading the body still gets all of it,
+// byte for byte, although the gateway releases the body as soon as the
+// first data arrives.
+func TestEarlyReplyStillGetsWholeBody(t *testing.T) {
+	got := make(chan []byte, 1)
+	u := &upstream{Server: httptest.NewServer(sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, "data: {\"choices\":[]}\n\n")
+		flush()
+		time.Sleep(20 * time.Millisecond) // the gateway is relaying by now
+		b, err := io.ReadAll(r.Body)
+		if err != nil || int64(len(b)) != r.ContentLength {
+			t.Errorf("read %d of %d bytes: %v", len(b), r.ContentLength, err)
+		}
+		got <- b
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))}
+	t.Cleanup(u.Close)
+	g := start(t, "", false, u)
+	prompt := strings.Repeat("è😀\\\"", 1<<20) // ~8 MiB once encoded
+	body := `{"model":"x","stream":true,"messages":[{"role":"user","content":"` + prompt + `"}]}`
+	res, out := g.post(t, body)
+	if res.StatusCode != 200 || !strings.HasSuffix(out, "data: [DONE]\n\n") {
+		t.Fatalf("%d %.200s", res.StatusCode, out)
+	}
+	var sent, want map[string]any
+	if err := json.Unmarshal(<-got, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(body), &want); err != nil {
+		t.Fatal(err)
+	}
+	want["model"] = "real0"
+	if !reflect.DeepEqual(sent, want) {
+		t.Error("the body sent differs from the one received")
+	}
+}
+
+// A redirect sends the body again through GetBody: the same bytes.
+func TestRedirectResendsSameBody(t *testing.T) {
+	var mu sync.Mutex
+	var bodies [][]byte
+	u := &upstream{Server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, b)
+		mu.Unlock()
+		if r.URL.Path == "/v1/chat/completions" {
+			http.Redirect(w, r, "/v1/moved", http.StatusTemporaryRedirect)
+			return
+		}
+		status(200, okBody)(w, r)
+	}))}
+	t.Cleanup(u.Close)
+	g := start(t, "", false, u)
+	if res, out := g.post(t, req); res.StatusCode != 200 || out != okBody {
+		t.Fatalf("%d %s", res.StatusCode, out)
+	}
+	if len(bodies) != 2 || len(bodies[0]) == 0 || !bytes.Equal(bodies[0], bodies[1]) {
+		t.Errorf("bodies = %q", bodies)
+	}
+}
+
+func TestHeldBody(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789"), 100_000)
+	h := newHeldBody(data)
+	r, err := h.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Released while a reader is in the middle: that reader still sends it
+	// all, read from another goroutine as the transport does.
+	first := make([]byte, 10)
+	if _, err := io.ReadFull(r, first); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan []byte)
+	go func() {
+		rest, _ := io.ReadAll(r)
+		done <- rest
+	}()
+	h.release()
+	if got := append(first, <-done...); !bytes.Equal(got, data) {
+		t.Errorf("read %d bytes, want %d identical", len(got), len(data))
+	}
+	if n, err := r.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Errorf("read after the end = %d, %v", n, err)
+	}
+	r.Close()
+	if _, err := h.open(); !errors.Is(err, errBodyReleased) {
+		t.Errorf("open after release: %v", err)
+	}
+	if h.size != int64(len(data)) {
+		t.Errorf("size = %d", h.size)
+	}
+	var nilBody *heldBody
+	nilBody.release() // no panic
+}
