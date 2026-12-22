@@ -91,10 +91,10 @@ aliases:
 | `server.max_body_bytes` | 10 MiB | Oltre questa soglia risponde 413. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
-| `timeouts.first_data` | `30s` | Attesa dopo gli header fino al primo dato: in una risposta SSE (`text/event-stream`) il primo evento `data:`, altrimenti il primo byte. Deve essere positivo. |
+| `timeouts.first_data` | `30s` | Attesa dopo gli header fino al primo dato: in una risposta SSE (`text/event-stream`) il primo evento `data:`, altrimenti il primo byte del corpo, anche nelle risposte non in streaming. Deve essere positivo. |
 | `timeouts.idle` | `0s` (spento) | Silenzio massimo del provider fra due letture durante l'inoltro. Il tempo speso a scrivere al client non conta. Non può essere negativo. |
 | `cooldown.rate_limit` | `60s` | Dopo un 429 senza `Retry-After`. |
-| `cooldown.error` | `15s` | Dopo errore di rete, timeout o 5xx. `0s` lo disattiva. |
+| `cooldown.error` | `15s` | Dopo errore di rete, timeout (compreso `idle timeout`), 5xx, un errore dentro una risposta 200 (`upstream stream error`) o `no data before limit`. `0s` lo disattiva. |
 | `providers.*.include_usage` | `false` | Aggiunge `stream_options.include_usage` alle richieste in streaming. |
 
 I campi sconosciuti sono un errore, così un refuso non passa inosservato. I nomi di alias e
@@ -102,12 +102,15 @@ provider non possono contenere `/`.
 
 > **Attenzione, cambio di comportamento:** `first_data` è attivo di default a 30s. Un provider che
 > invia subito gli header e il primo token dopo più di 30 secondi prima funzionava, ora il
-> tentativo fallisce (con failover, se configurato). Per quei modelli alza il valore.
+> tentativo fallisce (con failover, se configurato). Vale anche per le risposte non in streaming,
+> dove conta il primo byte del corpo: un modello lento a generare una risposta intera ricade qui.
+> Per quei modelli alza il valore.
 
 Nelle risposte SSE i commenti e le righe vuote non sono dati: il gateway li trattiene, fino a
 64 KiB, e li inoltra insieme al primo evento. Oltre il limite il tentativo fallisce con causa
 `no data before limit`. Una risposta 2xx che finisce senza dati fallisce con causa
-`no data before end`: si passa alla destinazione successiva, senza cooldown.
+`no data before end`: si passa alla destinazione successiva, senza cooldown. Come prevede SSE,
+una riga finisce con LF, CR o CRLF, e un BOM UTF-8 all'inizio dello stream viene ignorato.
 
 ### Strategia e failover
 
@@ -226,8 +229,8 @@ GOOS=linux GOARCH=arm64 go build -o dist/memtest ./tools/memtest   # poi copialo
 codice 1 se non tutte le risposte sono complete.
 
 `tools/loadtest` misura richieste/s, latenze e ritardo aggiunto dal gateway rispetto
-all'accesso diretto a un finto upstream (opzioni e significato dei risultati nel commento in testa
-a `tools/loadtest/main.go`): `go run ./tools/loadtest -bin dist/gollmd`. I valori di partenza sono
+all'accesso diretto a un finto upstream: `go run ./tools/loadtest -bin dist/gollmd`. Le opzioni
+le elenca `go run ./tools/loadtest -h`. I valori di partenza sono
 in [`docs/misure/baseline.md`](docs/misure/baseline.md).
 
 ## Sviluppo
@@ -309,14 +312,15 @@ aggiornare il gateway.
 **Timeout per fase.** Un timeout totale troncherebbe gli stream lunghi, quindi ogni attesa ha il
 suo limite: gli header (`header`, `stream_header`), il primo dato (`first_data`) e il silenzio
 durante l'inoltro (`idle`). La lettura dei corpi di errore che portano al failover si ferma dopo
-2 secondi. `idle` è spento di default: attivarlo interromperebbe gli stream lenti di chi
-aggiorna senza cambiare la config. Quando scatta, con causa `idle timeout`, il gateway chiude la
+2 secondi. `idle` è spento di default: attivarlo di default interromperebbe gli stream lenti di
+chi aggiorna senza cambiare la config. Quando scatta, con causa `idle timeout`, il gateway chiude la
 connessione senza failover.
 
 **Failover solo prima del primo byte.** Dopo, stato e parte della risposta sono già al client:
-accodare l'output di un altro modello produrrebbe una risposta corrotta. Il gateway legge il
-primo blocco prima di rispondere, così una connessione che cade subito può ancora essere
-recuperata. Se lo stream si interrompe dopo, chiude la connessione, così il client non scambia
+accodare l'output di un altro modello produrrebbe una risposta corrotta. Prima di rispondere il gateway
+legge fino al primo dato: in una risposta SSE fino al primo evento `data:`, trattenendo commenti
+e righe vuote fino a 64 KiB; altrimenti il primo blocco del corpo. Così una connessione che cade
+o tace subito può ancora essere recuperata. Se lo stream si interrompe dopo, chiude la connessione, così il client non scambia
 una risposta monca per completa.
 
 **Errori dentro una risposta 2xx.** Un oggetto `"error"` di primo livello in una riga `data:`, o
