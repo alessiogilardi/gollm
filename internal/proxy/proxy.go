@@ -88,6 +88,7 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 	}
 
 	var failures []failure
+	var cache bodyCache
 	for i, target := range plan.Targets {
 		if i == 1 {
 			p.metrics.FailoverStarted(rec.Alias)
@@ -96,7 +97,7 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 			Time: time.Now(), Alias: plan.Alias, Stream: req.stream,
 			Provider: target.Provider, Model: target.Model,
 		}
-		res, fail := p.send(r.Context(), cfg, target, req)
+		res, fail := p.send(r.Context(), cfg, target, req, &cache)
 		if r.Context().Err() != nil {
 			// The client left: that says nothing about the provider, so the
 			// attempt enters only the logical request.
@@ -122,6 +123,9 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 			failures = append(failures, *fail)
 			continue
 		}
+		// Nothing past this point reads the body: drop the references so the
+		// request can be freed while a long answer streams.
+		req.fields, cache, res.Request = nil, bodyCache{}, nil
 		p.relay(w, r, cfg, target, req, res, attempt, rec)
 		return
 	}
@@ -207,7 +211,21 @@ func baseWriter(w http.ResponseWriter) http.ResponseWriter {
 
 func decodeRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, *rejection) {
 	var req request
-	body, err := io.ReadAll(http.MaxBytesReader(baseWriter(w), r.Body, limit))
+	// A declared length within the limit sizes the buffer at once, so the
+	// body is not copied while it grows; the extra MinRead bytes leave room
+	// for the read that finds the end. A false length only costs growth, and
+	// without one io.ReadAll grows more tightly than a bytes.Buffer. The
+	// limit holds either way.
+	in := http.MaxBytesReader(baseWriter(w), r.Body, limit)
+	var body []byte
+	var err error
+	if n := r.ContentLength; n > 0 && n <= limit {
+		buf := bytes.NewBuffer(make([]byte, 0, n+bytes.MinRead))
+		_, err = buf.ReadFrom(in)
+		body = buf.Bytes()
+	} else {
+		body, err = io.ReadAll(in)
+	}
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -282,8 +300,17 @@ func retriable(status int) bool {
 	return status >= 500
 }
 
-// send makes one attempt. It returns either a response or a failure.
-func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Target, req request) (*response, *failure) {
+// bodyCache keeps the encoded body of the last attempt of a request, with
+// what it depends on, so that the next attempt can send it again.
+type bodyCache struct {
+	model string
+	usage bool // stream_options added
+	body  []byte
+}
+
+// send makes one attempt. It returns either a response or a failure. The body
+// in cache is reused when the model and the decision on usage are the same.
+func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Target, req request, cache *bodyCache) (*response, *failure) {
 	provider := cfg.Providers[target.Provider]
 	fail := &failure{target: target}
 
@@ -295,11 +322,17 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 			return nil, fail
 		}
 	}
-	body, err := buildBody(req, target.Model, provider.IncludeUsage)
-	if err != nil {
-		fail.reason, fail.class = "cannot encode the request", "network"
-		return nil, fail
+	_, set := req.fields["stream_options"]
+	usage := provider.IncludeUsage && req.stream && !set
+	if cache.body == nil || cache.model != target.Model || cache.usage != usage {
+		body, err := buildBody(req, target.Model, usage)
+		if err != nil {
+			fail.reason, fail.class = "cannot encode the request", "network"
+			return nil, fail
+		}
+		*cache = bodyCache{model: target.Model, usage: usage, body: body}
 	}
+	body := cache.body
 
 	// This timer covers only the wait for the headers: it is stopped as soon as
 	// they arrive. The wait for the first data has its own, below.

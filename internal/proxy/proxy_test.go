@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,8 +11,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1501,5 +1504,162 @@ func TestUpstreamIDDoesNotKeepHeader(t *testing.T) {
 	}
 	if unsafe.StringData(id) == unsafe.StringData(long) {
 		t.Error("the capped ID shares memory with the header")
+	}
+}
+
+// rawUpstream answers the given statuses in turn and keeps each raw body.
+type rawUpstream struct {
+	*httptest.Server
+	mu     sync.Mutex
+	bodies [][]byte
+}
+
+func rawFake(t *testing.T, statuses ...int) *rawUpstream {
+	t.Helper()
+	u := &rawUpstream{}
+	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		u.mu.Lock()
+		code := statuses[min(len(u.bodies), len(statuses)-1)]
+		u.bodies = append(u.bodies, b)
+		u.mu.Unlock()
+		status(code, okBody)(w, r)
+	}))
+	t.Cleanup(u.Close)
+	return u
+}
+
+func chatOnce(t *testing.T, y, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	cfg, err := config.Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	New(router.New(), metrics.New()).Chat(w, httptest.NewRequest("POST", "/", strings.NewReader(body)), cfg)
+	return w
+}
+
+// The encoded body is reused only for the same decision on include_usage: a
+// failover between a provider that asks for usage and one that does not sends
+// two different bodies.
+func TestBodyReuseRespectsIncludeUsage(t *testing.T) {
+	first, second := fake(t, status(503, "busy")), fake(t, status(200, okBody))
+	y := "providers:\n" +
+		"  p0: {base_url: " + first.URL + "/v1, include_usage: true}\n" +
+		"  p1: {base_url: " + second.URL + "/v1}\n" +
+		"aliases:\n  x:\n    failover: true\n    targets:\n" +
+		"      - {provider: p0, model: m}\n      - {provider: p1, model: m}\n"
+	if w := chatOnce(t, y, streamReq); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if got := first.body.Load().(map[string]any)["stream_options"]; fmt.Sprint(got) != "map[include_usage:true]" {
+		t.Errorf("p0 stream_options = %v", got)
+	}
+	if got, ok := second.body.Load().(map[string]any)["stream_options"]; ok {
+		t.Errorf("p1 must not get stream_options: %v", got)
+	}
+}
+
+// Two targets with the same provider and the same real model get the same
+// bytes.
+func TestBodyReuseSameModel(t *testing.T) {
+	u := rawFake(t, 503, 200)
+	y := "providers:\n  p: {base_url: " + u.URL + "/v1, include_usage: true}\n" +
+		"aliases:\n  x:\n    failover: true\n    targets:\n" +
+		"      - {provider: p, model: m}\n      - {provider: p, model: m}\n"
+	if w := chatOnce(t, y, streamReq); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if len(u.bodies) != 2 || !bytes.Equal(u.bodies[0], u.bodies[1]) {
+		t.Fatalf("bodies = %q", u.bodies)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(u.bodies[1], &sent); err != nil || sent["model"] != "m" || sent["stream_options"] == nil {
+		t.Errorf("sent = %v, %v", sent, err)
+	}
+}
+
+// The Content-Length only sizes the read buffer: a missing, false or huge one
+// still reads the real body, within the limit.
+func TestParseWithoutContentLength(t *testing.T) {
+	big := `{"model":"x","messages":[{"role":"user","content":"` + strings.Repeat("a", 300<<10) + `"}]}`
+	parse := func(body string, length, limit int64) (request, *httptest.ResponseRecorder, bool) {
+		r := httptest.NewRequest("POST", "/", strings.NewReader(body))
+		r.ContentLength = length
+		w := httptest.NewRecorder()
+		got, ok := parseRequest(w, r, limit)
+		return got, w, ok
+	}
+	if got, w, ok := parse(big, -1, 1<<20); !ok || got.model != "x" {
+		t.Errorf("without Content-Length: %v %s", ok, w.Body.String())
+	}
+	if _, w, ok := parse(big, -1, 100<<10); ok || w.Code != 413 {
+		t.Errorf("without Content-Length, over the limit: %v %d", ok, w.Code)
+	}
+	// A declared length shorter than the body: parseRequest reads what the
+	// reader gives; net/http would cut it at 10 bytes.
+	if got, w, ok := parse(`{"model":"abcdefgh"}`, 10, 1<<20); ok && got.model != "abcdefgh" {
+		t.Errorf("short Content-Length: %+v %s", got, w.Body.String())
+	}
+	// A declared length past the limit must not size the buffer.
+	if got, w, ok := parse(`{"model":"x"}`, 1<<40, 1<<20); !ok || got.model != "x" {
+		t.Errorf("huge Content-Length: %v %s", ok, w.Body.String())
+	}
+
+	// The same through a real server: the body sent chunked, then a
+	// Content-Length of 10 with 20 bytes after it.
+	g := start(t, "", false, fake(t, status(200, okBody)))
+	r, err := http.NewRequest("POST", g.URL, io.MultiReader(strings.NewReader(big)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ContentLength = -1
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Errorf("chunked body: %d", res.StatusCode)
+	}
+	conn, err := net.Dial("tcp", g.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"+`{"model":"abcdefgh"}`)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	res, err = http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 400 {
+		t.Errorf("false Content-Length: %d", res.StatusCode)
+	}
+}
+
+// Escapes, non-ASCII text and JSON nested in strings reach the provider with
+// the same value.
+func TestUnicodeAndEscapesPreserved(t *testing.T) {
+	u := fake(t, status(200, okBody))
+	g := start(t, "", false, u)
+	body := `{"model":"x","messages":[` +
+		`{"role":"user","content":"perch\u00e8 \\\" \u2028 caf\u00e9 😀 \ud83d\ude00 <>&"},` +
+		`{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",` +
+		`"function":{"name":"f","arguments":"{\"a\":[1,{\"b\":\"\\u00e8\"}],\"q\":\"\\\"\"}"}}]}],` +
+		`"tools":[{"type":"function","function":{"name":"f","parameters":` +
+		`{"type":"object","properties":{"a":{"type":"array","items":{}}}}}}],"temperature":1e-3}`
+	if res, out := g.post(t, body); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, out)
+	}
+	var want map[string]any
+	if err := json.Unmarshal([]byte(body), &want); err != nil {
+		t.Fatal(err)
+	}
+	want["model"] = "real0"
+	if got := u.body.Load().(map[string]any); !reflect.DeepEqual(got, want) {
+		t.Errorf("sent = %v\nwant %v", got, want)
 	}
 }
