@@ -210,8 +210,9 @@ func baseWriter(w http.ResponseWriter) http.ResponseWriter {
 }
 
 // maxPresize bounds the buffer allocated from the declared Content-Length
-// before any byte of the body has arrived.
-const maxPresize = 1 << 20
+// before any byte of the body has arrived. It covers a 200 KiB prompt; a
+// larger body grows from here as its bytes arrive.
+const maxPresize = 256 << 10
 
 func decodeRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, *rejection) {
 	var req request
@@ -331,6 +332,9 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	_, set := req.fields["stream_options"]
 	usage := provider.IncludeUsage && req.stream && !set
 	if cache.body == nil || cache.model != target.Model || cache.usage != usage {
+		// The old body cannot be reused: let it go before encoding the new
+		// one, so the two are not alive together.
+		*cache = bodyCache{}
 		body, err := buildBody(req, target.Model, usage)
 		if err != nil {
 			fail.reason, fail.class = "cannot encode the request", "network"
