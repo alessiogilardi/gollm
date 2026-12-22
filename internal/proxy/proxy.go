@@ -176,6 +176,9 @@ func reject(w http.ResponseWriter, rec *metrics.Request, bad rejection) {
 	WriteError(w, bad.status, "invalid_request_error", bad.code, bad.message)
 }
 
+// errBodyTimeout refuses a body that did not arrive within body_timeout.
+var errBodyTimeout = rejection{http.StatusRequestTimeout, "body_timeout", "request body not received in time"}
+
 // maxModelName bounds a model name that is no configured alias, before it
 // reaches the router and the per-target counters.
 const maxModelName = 256
@@ -190,8 +193,15 @@ func parseRequest(w http.ResponseWriter, r *http.Request, limit int64, timeout t
 	// Where the writer has no deadlines, as httptest.ResponseRecorder, the
 	// body is read without one.
 	rc := http.NewResponseController(w)
-	deadline := rc.SetReadDeadline(time.Now().Add(timeout)) == nil
+	until := time.Now().Add(timeout)
+	deadline := rc.SetReadDeadline(until) == nil
 	req, bad := decodeRequest(w, r, limit)
+	if bad != nil && bad.code == "bad_body" && deadline && !time.Now().Before(until) {
+		// A read that failed once the deadline passed failed because of
+		// it, also where net/http reports its own error instead, as for a
+		// chunked body cut in its trailer.
+		bad = &errBodyTimeout
+	}
 	if bad == nil {
 		if deadline {
 			// A deadline left behind would hit the read with which
@@ -270,7 +280,7 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, limit int64) (request
 			return req, &rejection{http.StatusRequestEntityTooLarge, "body_too_large", "request body too large"}
 		}
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			return req, &rejection{http.StatusRequestTimeout, "body_timeout", "request body not received in time"}
+			return req, &errBodyTimeout
 		}
 		return req, &rejection{http.StatusBadRequest, "bad_body", "cannot read the request body"}
 	}

@@ -1726,47 +1726,55 @@ func TestLongConfiguredAliasStillWorks(t *testing.T) {
 }
 
 // stall sends the headers of a request and part of its body, then waits.
-func stall(t *testing.T, addr string) net.Conn {
+func stall(t *testing.T, addr, partial string) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-		len(req), req[:10])
+	io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"+partial)
 	return conn
 }
 
 // A body that does not arrive within body_timeout is refused with 408, and
 // the gateway refused it: the client did not leave.
 func TestBodyTimeout(t *testing.T) {
-	u := fake(t, status(200, okBody))
-	g := start(t, "server: {body_timeout: 100ms}\n", true, u)
-	conn := stall(t, g.Listener.Addr().String())
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	started := time.Now()
-	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(res.Body)
-	if d := time.Since(started); d > time.Second {
-		t.Errorf("answered after %v", d)
-	}
-	var e struct{ Error struct{ Type, Code string } }
-	if err := json.Unmarshal(body, &e); err != nil || res.StatusCode != 408 || e.Error.Code != "body_timeout" {
-		t.Fatalf("%d %s", res.StatusCode, body)
-	}
-	if !res.Close {
-		t.Error("the connection must be closed: the rest of the body is still on the wire")
-	}
-	rec := g.request(t)
-	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 408 || rec.Reason != "body_timeout" || len(rec.Attempts) != 0 {
-		t.Errorf("request = %+v", rec)
-	}
-	if u.calls.Load() != 0 {
-		t.Error("the upstream must not be called")
+	for name, partial := range map[string]string{
+		"content length": fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(req), req[:10]),
+		"chunked":        "Transfer-Encoding: chunked\r\n\r\n5\r\n" + req[:5] + "\r\n",
+		// net/http reports the expired read in the trailer as its own error.
+		"chunked trailer": fmt.Sprintf("Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n", len(req), req),
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := fake(t, status(200, okBody))
+			g := start(t, "server: {body_timeout: 100ms}\n", true, u)
+			conn := stall(t, g.Listener.Addr().String(), partial)
+			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			started := time.Now()
+			res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(res.Body)
+			if d := time.Since(started); d > time.Second {
+				t.Errorf("answered after %v", d)
+			}
+			var e struct{ Error struct{ Type, Code string } }
+			if err := json.Unmarshal(body, &e); err != nil || res.StatusCode != 408 || e.Error.Code != "body_timeout" {
+				t.Fatalf("%d %s", res.StatusCode, body)
+			}
+			if !res.Close {
+				t.Error("the connection must be closed: the rest of the body is still on the wire")
+			}
+			rec := g.request(t)
+			if rec.Outcome != metrics.OutcomeRejected || rec.Status != 408 || rec.Reason != "body_timeout" || len(rec.Attempts) != 0 {
+				t.Errorf("request = %+v", rec)
+			}
+			if u.calls.Load() != 0 {
+				t.Error("the upstream must not be called")
+			}
+		})
 	}
 }
 
