@@ -1,6 +1,6 @@
 # Handoff · piano di miglioramento di gollm
 
-Sessione del 21–22 dicembre 2026. **Fase 0 completata il 22 dicembre** (merge `🔀 Merge CI and releases` su `main`, non pushato; tag locale `v0.0.0`). Da qui si riparte con la **fase 1**, in modalità subagent-driven.
+Sessione del 21–22 dicembre 2026. **Fase 0** unita e pushata (`v0.0.0`). **Fase 1** unita in `main` il 22 dicembre (`c62254d`), non pushata. Si riparte con la **fase 2**, in modalità subagent-driven.
 
 ## Fase 0: esito
 
@@ -13,6 +13,42 @@ Sessione del 21–22 dicembre 2026. **Fase 0 completata il 22 dicembre** (merge 
   - `trailing-whitespace` esclude i `.go`.
 - Le stesse correzioni valgono per il template Python di `py-project-creator`, che non è stato toccato.
 - Da fare dopo il push dell'utente: verificare `v0.0.0` sul remoto e la PR di prova con un test rotto, se l'utente la autorizza.
+
+## Fase 1: esito
+
+- Unita in `main` con `c62254d` (`--no-ff`), non pushata. Il push di `main` rilascerebbe `v0.1.0`.
+- Baseline in `docs/misure/baseline.md`. Il confronto finale con memtest dà 26,3 MB a 4 KiB e 57,1 MB a 200 KiB, con 50/50 risposte complete. Il secondo valore è +5,4% sulla mediana, accettato perché sta dentro l'intervallo misurato.
+- Revisione finale del ramo pulita. Codex ha fatto cinque giri; ho corretto:
+  - il riconoscimento del tipo SSE e di BOM e `\r`;
+  - il limite dei 64 KiB, ora deciso dalla posizione;
+  - l'attesa inutile oltre il limite;
+  - la scansione quadratica del preambolo;
+  - i controlli di completezza di memtest e loadtest;
+  - la verifica del failover nel loadtest.
+- Rilievi Codex respinti, con il costo se la scelta è sbagliata:
+  - **un `data:` seguito da un blocco:** conta come primo dato. Il blocco successivo lo copre `idle`. Costo: con `idle: 0s` la richiesta resta appesa;
+  - **memoria di `loadtest -duration`:** tiene tutti i campioni, nel processo del generatore e non in quello misurato. Costo: le prove di molte ore vorranno un campionamento limitato;
+  - **chiave `error` scritta con escape:** non la riconosce. Costo: un errore scritto così risulta un successo;
+  - **400 con il corpo bloccato:** passa al provider successivo, come già faceva prima della fase 1 quando la connessione cadeva. Costo: un cooldown e un tentativo in più;
+  - **scenario `interrupt` con pochissime richieste:** può non iniettare interruzioni. Con i valori predefiniti le inietta sempre;
+  - **errore nello stream dopo che il client è uscito:** conta lo stesso come errore del provider;
+  - **failover nel loadtest:** il controllo confronta i totali, quindi due errori di instradamento che si compensano passano inosservati.
+- Imprecisioni rimandate, ancora aperte:
+  - i test non fissano le stringhe esatte delle cause;
+  - nessun test per una risposta JSON 2xx silenziosa;
+  - il log del taglio idle mostra `context canceled` invece della causa;
+  - nel peggiore dei casi restano trattenuti fino a 72 KiB;
+  - l'esenzione dal cooldown per `no data before end` passa dallo stato;
+  - il test di uscita del client non verifica che la richiesta upstream venga annullata;
+  - il test dei timer dura circa 8 s;
+  - manca un benchmark con `"error":null` in ogni chunk;
+  - memtest non pulisce la cartella temporanea;
+  - mancano limiti e gestione dei segnali in loadtest;
+  - in `baseline.md` mancano `make build` e i parametri predefiniti degli strumenti, e l'heap da 33 a 41 MB non è commentato;
+  - gli script che generano le tabelle della baseline non sono nel repo;
+  - `countEvents` è duplicato nei due strumenti;
+  - il commento di `failoverExercised` dice "esattamente una volta" ma il codice confronta solo i totali.
+- Prossima fase: 2, tracciamento delle richieste.
 
 ## Stato
 
