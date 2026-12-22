@@ -684,3 +684,19 @@ func TestAccessLogFirstByte(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardSections(t *testing.T) {
+	_, hs, _ := setup(t, yamlFor(okUpstream(t).URL, "fast", ""))
+	status, page := get(t, hs.URL+"/", "")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", status)
+	}
+	for _, id := range []string{`id="service"`, `id="requests"`} {
+		if !strings.Contains(page, id) {
+			t.Errorf("page does not contain %s", id)
+		}
+	}
+	if regexp.MustCompile(`\.innerHTML\s*=`).MatchString(page) {
+		t.Error("page assigns innerHTML: client data must go through textContent")
+	}
+}

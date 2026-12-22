@@ -64,7 +64,7 @@ print(reply.choices[0].message.content)
 | `GET /healthz` | Risponde `{"status":"ok"}` | no |
 | `GET /stats` | Contatori, richieste recenti e 429 in JSON | no |
 | `GET /metrics` | Formato testuale Prometheus | no |
-| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi | no |
+| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, provider, modelli, 429 e richieste recenti con i tentativi espandibili | no |
 
 ## Configurazione
 

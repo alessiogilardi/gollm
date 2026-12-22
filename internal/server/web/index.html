@@ -13,11 +13,16 @@
   th, td { text-align: left; padding: .25rem .75rem .25rem 0; white-space: nowrap;
            border-bottom: 1px solid #8884; }
   .bad { color: #d33; }
+  .cut { color: #b60; font-style: italic; }
+  td { vertical-align: top; }
+  summary { cursor: pointer; }
 </style>
 </head>
 <body>
 <h1>gollmd</h1>
 <p id="status">caricamento…</p>
+<h2>Servizio</h2>
+<div class="scroll"><table id="service"></table></div>
 <h2>Provider</h2>
 <p id="providers"></p>
 <h2>Modelli</h2>
@@ -25,7 +30,7 @@
 <h2>429 recenti</h2>
 <div class="scroll"><table id="limits"></table></div>
 <h2>Richieste recenti</h2>
-<div class="scroll"><table id="recent"></table></div>
+<div class="scroll"><table id="requests"></table></div>
 <script>
 const $ = id => document.getElementById(id);
 const time = t => t ? new Date(t).toLocaleTimeString() : "";
@@ -34,30 +39,94 @@ const time = t => t ? new Date(t).toLocaleTimeString() : "";
 function table(id, heads, rows) {
   const el = $(id);
   el.replaceChildren();
-  const add = (tag, cells, bad) => {
+  const add = (tag, cells, cls) => {
     const tr = el.insertRow();
-    if (bad) tr.className = "bad";
+    if (cls) tr.className = cls;
     for (const c of cells) {
       const cell = document.createElement(tag);
-      cell.textContent = c;
+      if (c instanceof Node) cell.append(c);
+      else cell.textContent = c;
       tr.append(cell);
     }
   };
   add("th", heads);
-  for (const r of rows) add("td", r.cells, r.bad);
+  for (const r of rows) add("td", r.cells, r.cls);
 }
 
 const attemptRow = a => ({
-  bad: a.status >= 400 || !!a.error,
+  cls: a.status >= 400 || a.error ? "bad" : "",
   cells: [time(a.time), a.alias || "-", a.provider, a.model, a.status || "-",
           a.latency_ms + " ms", a.prompt_tokens + " / " + a.completion_tokens, a.error || ""],
 });
 const attemptHeads = ["ora", "alias", "provider", "modello", "stato", "durata", "token in/out", "errore"];
 
+const outcomes = {
+  success: "successo", rejected: "rifiutata", upstream_error: "errore upstream",
+  timeout: "timeout", canceled: "annullata", interrupted: "interrotta",
+};
+const outcomeClass = { rejected: "bad", upstream_error: "bad", timeout: "bad", interrupted: "cut" };
+
+const percentile = v => v ? Math.round(v) + " ms" : "n.d.";
+const coverage = c => c.total
+  ? c.reported + " su " + c.total + " (" + Math.round(100 * c.reported / c.total) + "%)"
+  : "n.d.";
+
+function serviceRows(v, uptime) {
+  return [
+    ["richieste attive", v.inflight],
+    ["esiti", Object.entries(outcomes).map(([k, name]) => name + " " + (v.outcomes[k] || 0)).join(", ")],
+    ["failover", v.failovers],
+    ["durata totale p95", percentile(v.p95_total_ms)],
+    ["primo byte p95", percentile(v.p95_first_byte_ms)],
+    ["campioni nella finestra", v.window],
+    ["copertura token JSON", coverage(v.usage_coverage.json)],
+    ["copertura token SSE", coverage(v.usage_coverage.sse)],
+    ["attivo da", uptime + " s"],
+  ].map(cells => ({ cells }));
+}
+
+function attemptLine(a) {
+  const tokens = (a.prompt_known ? a.prompt_tokens : "n.d.") + " / " + (a.completion_known ? a.completion_tokens : "n.d.");
+  const line = document.createElement("div");
+  if (a.status >= 400 || a.error) line.className = "bad";
+  line.textContent = [a.seq + ". " + a.provider + " / " + a.model,
+    a.status ? "stato " + a.status : "nessuna risposta", a.class, a.latency_ms + " ms",
+    "token " + tokens, a.upstream_id && "ID upstream " + a.upstream_id, a.error,
+  ].filter(Boolean).join(" · ");
+  return line;
+}
+
+// open holds the IDs of the expanded requests: every poll rebuilds the table.
+function attemptList(r, open) {
+  if (!r.attempts.length) return "nessuno";
+  const details = document.createElement("details");
+  details.dataset.id = r.id;
+  details.open = open.has(r.id);
+  const summary = document.createElement("summary");
+  summary.textContent = r.attempts.length === 1 ? "1 tentativo" : r.attempts.length + " tentativi";
+  details.append(summary, ...r.attempts.map(attemptLine));
+  return details;
+}
+
+function requestTable(requests) {
+  const open = new Set([...$("requests").querySelectorAll("details[open]")].map(d => d.dataset.id));
+  table("requests",
+    ["ora", "ID", "alias", "esito", "stato", "durata", "primo byte", "token in/out", "tentativi"],
+    requests.map(r => ({ cls: outcomeClass[r.outcome], cells: [
+      time(r.time), r.id.slice(0, 8), r.alias || "-",
+      (outcomes[r.outcome] || r.outcome) + (r.reason ? " (" + r.reason + ")" : ""),
+      r.status || "-", r.duration_ms + " ms",
+      r.first_byte_ms === null ? "-" : r.first_byte_ms + " ms",
+      r.prompt_tokens + " / " + r.completion_tokens + (r.usage_partial ? " (parziale)" : ""),
+      attemptList(r, open),
+    ] })));
+}
+
 async function refresh() {
   try {
     const s = await (await fetch("stats")).json();
-    $("status").textContent = "attivo da " + s.uptime_seconds + " s, aggiornato alle " + time(Date.now());
+    $("status").textContent = "aggiornato alle " + time(Date.now());
+    table("service", ["dato", "valore"], serviceRows(s.service, s.uptime_seconds));
     $("providers").textContent = s.providers
       .map(p => p.name + (p.key_set ? "" : " (chiave mancante)")).join(", ");
     table("targets",
@@ -66,7 +135,7 @@ async function refresh() {
         t.prompt_tokens, t.completion_tokens, Math.round(t.latency_avg_ms), Math.round(t.latency_p95_ms),
         time(t.last_cooldown_until)] })));
     table("limits", attemptHeads, s.rate_limits.map(attemptRow));
-    table("recent", attemptHeads, s.recent.map(attemptRow));
+    requestTable(s.requests);
   } catch (e) {
     $("status").textContent = "gateway non raggiungibile";
   }
