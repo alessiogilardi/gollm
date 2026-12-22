@@ -563,7 +563,9 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	attempt.PromptKnown, attempt.CompletionKnown = usage.PromptKnown, usage.CompletionKnown
 	attempt.UsageState = usage.state()
 	attempt.Latency = time.Since(attempt.Time)
-	clientLeft := left || r.Context().Err() != nil
+	// A context canceled after a complete answer says nothing: only a read
+	// that failed because the client left makes it a cancel.
+	clientLeft := left || upstreamErr != nil && r.Context().Err() != nil
 	switch {
 	case upstreamErr != nil && !clientLeft:
 		attempt.Error, attempt.Class = "stream interrupted", "stream_interrupted"

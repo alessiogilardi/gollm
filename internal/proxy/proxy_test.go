@@ -1341,3 +1341,49 @@ func TestClientLeavesDuringUpload(t *testing.T) {
 		t.Error("the upstream must not be called")
 	}
 }
+
+// A client closing right after the last byte of a complete answer leaves a
+// success.
+func TestClientLeavesAfterLastByte(t *testing.T) {
+	reg := metrics.New()
+	p := New(router.New(), reg)
+	cfg, err := config.Parse([]byte("providers:\n  p0: {base_url: http://up.test/v1}\naliases:\n  x: {targets: [{provider: p0, model: m}]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
+	rec := reg.Begin(time.Now())
+	r = r.WithContext(metrics.WithRequest(ctx, rec))
+	upCtx, upCancel := context.WithCancelCause(context.Background())
+	res := &response{
+		Response: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(okBody[5:]))},
+		first: []byte(okBody[:5]), ctx: upCtx, cancel: upCancel,
+	}
+	w := &cancelOnLastWrite{ResponseRecorder: httptest.NewRecorder(), total: len(okBody), cancel: cancel}
+	target := cfg.Aliases["x"].Targets[0]
+	p.relay(w, r, cfg, target, request{model: "x"}, res, metrics.Attempt{Time: time.Now()}, rec)
+	if w.Body.String() != okBody {
+		t.Fatalf("body = %q", w.Body.String())
+	}
+	if rec.Outcome != metrics.OutcomeSuccess || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+// cancelOnLastWrite cancels the request once the whole body is written.
+type cancelOnLastWrite struct {
+	*httptest.ResponseRecorder
+	total  int
+	cancel context.CancelFunc
+}
+
+func (w *cancelOnLastWrite) Write(b []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(b)
+	if w.Body.Len() >= w.total {
+		w.cancel()
+	}
+	return n, err
+}
