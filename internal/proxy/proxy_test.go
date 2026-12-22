@@ -1602,6 +1602,17 @@ func TestParseWithoutContentLength(t *testing.T) {
 	if got, w, ok := parse(`{"model":"abcdefgh"}`, 10, 1<<20); ok && got.model != "abcdefgh" {
 		t.Errorf("short Content-Length: %+v %s", got, w.Body.String())
 	}
+	// A declared length within the limit sizes the buffer only up to
+	// maxPresize: a client that declares a large body and stalls holds little.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if got, w, ok := parse(`{"model":"x"}`, 64<<20, 128<<20); !ok || got.model != "x" {
+		t.Errorf("large Content-Length: %v %s", ok, w.Body.String())
+	}
+	runtime.ReadMemStats(&after)
+	if n := after.TotalAlloc - before.TotalAlloc; n > 8<<20 {
+		t.Errorf("a 64 MiB Content-Length allocated %d bytes", n)
+	}
 	// A declared length past the limit must not size the buffer.
 	if got, w, ok := parse(`{"model":"x"}`, 1<<40, 1<<20); !ok || got.model != "x" {
 		t.Errorf("huge Content-Length: %v %s", ok, w.Body.String())

@@ -209,18 +209,24 @@ func baseWriter(w http.ResponseWriter) http.ResponseWriter {
 	}
 }
 
+// maxPresize bounds the buffer allocated from the declared Content-Length
+// before any byte of the body has arrived.
+const maxPresize = 1 << 20
+
 func decodeRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, *rejection) {
 	var req request
 	// A declared length within the limit sizes the buffer at once, so the
 	// body is not copied while it grows; the extra MinRead bytes leave room
-	// for the read that finds the end. A false length only costs growth, and
-	// without one io.ReadAll grows more tightly than a bytes.Buffer. The
-	// limit holds either way.
+	// for the read that finds the end. The length is only a claim: up to
+	// maxPresize is allocated before the bytes arrive, so a client that
+	// declares a large body and stalls holds little; past it the buffer
+	// grows with the data. Without a length io.ReadAll grows more tightly
+	// than a bytes.Buffer. The limit holds either way.
 	in := http.MaxBytesReader(baseWriter(w), r.Body, limit)
 	var body []byte
 	var err error
 	if n := r.ContentLength; n > 0 && n <= limit {
-		buf := bytes.NewBuffer(make([]byte, 0, n+bytes.MinRead))
+		buf := bytes.NewBuffer(make([]byte, 0, min(n, maxPresize)+bytes.MinRead))
 		_, err = buf.ReadFrom(in)
 		body = buf.Bytes()
 	} else {
