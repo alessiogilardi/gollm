@@ -540,7 +540,12 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 			}
 			if req.stream {
 				// Send each chunk now instead of waiting for a full buffer.
-				_ = flusher.Flush()
+				// The write may only have buffered: the flush is what finds
+				// a client that is gone.
+				if err := flusher.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+					left = true
+					break
+				}
 			}
 		}
 		if eof {

@@ -1386,3 +1386,84 @@ func TestCoverageFollowsResponseFormat(t *testing.T) {
 		t.Errorf("coverage = %+v", cov)
 	}
 }
+
+// flushFails buffers the writes, but the client is gone: the flush fails.
+type flushFails struct{ *httptest.ResponseRecorder }
+
+func (flushFails) FlushError() error { return io.ErrClosedPipe }
+
+// A stream whose last flush fails did not reach the client.
+func TestFailedFlushIsClientLeaving(t *testing.T) {
+	reg := metrics.New()
+	p := New(router.New(), reg)
+	cfg, err := config.Parse([]byte("providers:\n  p0: {base_url: http://up.test/v1}\naliases:\n  x: {targets: [{provider: p0, model: m}]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := reg.Begin(time.Now())
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r = r.WithContext(metrics.WithRequest(r.Context(), rec))
+	const body = `data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5}}` + "\n\ndata: [DONE]\n\n"
+	upCtx, upCancel := context.WithCancelCause(context.Background())
+	res := &response{
+		Response: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader(""))},
+		first: []byte(body), eof: true, ctx: upCtx, cancel: upCancel,
+	}
+	target := cfg.Aliases["x"].Targets[0]
+	p.relay(flushFails{httptest.NewRecorder()}, r, cfg, target, request{model: "x", stream: true}, res,
+		metrics.Attempt{Time: time.Now(), Stream: true}, rec)
+	if rec.Outcome != metrics.OutcomeCanceled || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "canceled" {
+		t.Errorf("request = %+v", rec)
+	}
+	reg.Finish(rec, time.Now())
+	if c := reg.Snapshot().Service.Coverage["sse"]; c.Total != 0 {
+		t.Errorf("a stream the client did not get must stay out of the coverage: %+v", c)
+	}
+}
+
+// A client closing right after the last byte of a complete answer leaves a
+// success.
+func TestClientLeavesAfterLastByte(t *testing.T) {
+	reg := metrics.New()
+	p := New(router.New(), reg)
+	cfg, err := config.Parse([]byte("providers:\n  p0: {base_url: http://up.test/v1}\naliases:\n  x: {targets: [{provider: p0, model: m}]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
+	rec := reg.Begin(time.Now())
+	r = r.WithContext(metrics.WithRequest(ctx, rec))
+	upCtx, upCancel := context.WithCancelCause(context.Background())
+	res := &response{
+		Response: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(okBody[5:]))},
+		first: []byte(okBody[:5]), ctx: upCtx, cancel: upCancel,
+	}
+	w := &cancelOnLastWrite{ResponseRecorder: httptest.NewRecorder(), total: len(okBody), cancel: cancel}
+	target := cfg.Aliases["x"].Targets[0]
+	p.relay(w, r, cfg, target, request{model: "x"}, res, metrics.Attempt{Time: time.Now()}, rec)
+	if w.Body.String() != okBody {
+		t.Fatalf("body = %q", w.Body.String())
+	}
+	if rec.Outcome != metrics.OutcomeSuccess || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+// cancelOnLastWrite cancels the request once the whole body is written.
+type cancelOnLastWrite struct {
+	*httptest.ResponseRecorder
+	total  int
+	cancel context.CancelFunc
+}
+
+func (w *cancelOnLastWrite) Write(b []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(b)
+	if w.Body.Len() >= w.total {
+		w.cancel()
+	}
+	return n, err
+}
