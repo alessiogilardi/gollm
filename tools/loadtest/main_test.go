@@ -72,3 +72,28 @@ func TestClassify(t *testing.T) {
 		}
 	}
 }
+
+// With no cooldown, every gateway request of a failover scenario must try the
+// failing provider first, exactly once; the other scenarios never reach it.
+func TestFailoverExercised(t *testing.T) {
+	tests := []struct {
+		scenario     string
+		gateway, bad int64
+		want         bool
+	}{
+		{"fail429", 10, 10, true},
+		{"fail429", 10, 9, false},
+		{"fail429", 10, 0, false},
+		{"fail429", 10, 11, false},
+		{"timeout", 10, 10, true},
+		{"timeout", 10, 3, false},
+		{"ok", 10, 0, true},
+		{"ok", 10, 1, false},
+		{"interrupt", 10, 0, true},
+	}
+	for _, tt := range tests {
+		if got := failoverExercised(tt.scenario, tt.gateway, tt.bad); got != tt.want {
+			t.Errorf("%s, %d gateway requests, %d to /bad/: %v, want %v", tt.scenario, tt.gateway, tt.bad, got, tt.want)
+		}
+	}
+}

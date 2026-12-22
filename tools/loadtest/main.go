@@ -11,7 +11,8 @@
 //
 // The result is one JSON line on stdout. It exits 1 unless every response is
 // complete, apart from the interruptions that -scenario interrupt causes on
-// purpose.
+// purpose. In -scenario fail429 and timeout every gateway request must also
+// have tried the failing provider first.
 package main
 
 import (
@@ -297,7 +298,23 @@ func measure(o options) (res result, ok bool, err error) {
 	if res.Interrupted != injected {
 		log.Printf("interrupted responses: %d, injected by the upstream: %d", res.Interrupted, injected)
 	}
-	return res, res.Completed+res.Interrupted == res.Started && res.Interrupted == injected, nil
+	// A complete answer proves nothing about the failover if the gateway went
+	// straight to the good provider.
+	failover := failoverExercised(o.scenario, load.gateway.Load(), up.bad.Load())
+	if !failover {
+		log.Printf("requests to the failing provider: %d, gateway requests: %d", up.bad.Load(), load.gateway.Load())
+	}
+	return res, res.Completed+res.Interrupted == res.Started && res.Interrupted == injected && failover, nil
+}
+
+// failoverExercised reports whether every gateway request, warmup included,
+// tried the failing provider first, exactly once. The failover scenarios have
+// no cooldown, so none may skip it; the other scenarios have no such provider.
+func failoverExercised(scenario string, gateway, bad int64) bool {
+	if scenario == "fail429" || scenario == "timeout" {
+		return bad == gateway
+	}
+	return bad == 0
 }
 
 // upstream is the fake provider. The path says who is calling: /direct is the
@@ -306,6 +323,7 @@ type upstream struct {
 	options
 	active, maxActive atomic.Int32
 	direct, good      atomic.Int64 // streams answered, per path
+	bad               atomic.Int64 // requests to /bad/, answered or not
 	injected          atomic.Int64 // streams cut on purpose
 }
 
@@ -319,6 +337,7 @@ func (u *upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	answered := &u.good
 	switch {
 	case strings.HasPrefix(r.URL.Path, "/bad/"):
+		u.bad.Add(1)
 		if u.scenario == "timeout" {
 			<-r.Context().Done() // no headers until the gateway gives up
 			return
@@ -513,12 +532,14 @@ type load struct {
 	options
 	directURL, gatewayURL, body     string
 	started, completed, interrupted atomic.Int64
+	gateway                         atomic.Int64 // requests sent to gollmd
 	logged                          atomic.Int64
 }
 
 // pair sends one direct request and one through the gateway.
 func (l *load) pair(c client) (p pair, directOK, gatewayOK bool) {
 	p.direct, directOK = l.send(c.direct, l.directURL)
+	l.gateway.Add(1)
 	p.gateway, gatewayOK = l.send(c.gateway, l.gatewayURL)
 	return p, directOK, gatewayOK
 }
