@@ -538,6 +538,9 @@ La label `alias` è un alias configurato, oppure `_passthrough` (richiesta `prov
 valori diversi. Un alias tolto con un reload conserva i suoi contatori fino al riavvio. Gli ID di
 richiesta non compaiono mai nelle label.
 
+Nessuna metrica Prometheus ha una label `client`: i conteggi per client si leggono solo in
+`/stats` (campo `clients`) e nella dashboard.
+
 I token di una richiesta sono la somma dei soli conteggi noti. Ogni tentativo dice in `usage` se
 il provider li ha comunicati entrambi (`reported`), solo in parte (`partial`, anche con un oggetto
 `usage` vuoto) o per nulla (`missing`). La richiesta ha `usage_partial: true` se un tentativo che
