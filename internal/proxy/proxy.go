@@ -55,7 +55,25 @@ func New(rt *router.Router, reg *metrics.Registry) *Proxy {
 	// Transparent gzip would buffer the stream while decompressing.
 	transport.DisableCompression = true
 	// No Client.Timeout: it would also limit the body and cut long streams.
-	return &Proxy{router: rt, metrics: reg, client: &http.Client{Transport: transport}}
+	return &Proxy{router: rt, metrics: reg, client: &http.Client{
+		Transport: noLocation{transport},
+		// A redirect is never followed: the provider's headers and key must
+		// not reach another destination.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+}
+
+// noLocation drops the Location of a 3xx before the client sees it: the client
+// parses it before CheckRedirect, and its error on a bad one quotes the value,
+// which would end up in logs, /stats and the error body.
+type noLocation struct{ http.RoundTripper }
+
+func (t noLocation) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := t.RoundTripper.RoundTrip(r)
+	if err == nil && res.StatusCode/100 == 3 {
+		res.Header.Del("Location")
+	}
+	return res, err
 }
 
 // request is a client request after parsing.
@@ -414,8 +432,8 @@ type heldBody struct {
 func newHeldBody(b []byte) *heldBody { return &heldBody{size: int64(len(b)), b: b} }
 
 // open returns a new reader over the body. It is also the request's GetBody,
-// which the transport uses to send the body again on a retry or a redirect;
-// those only happen before a response is chosen, so before release.
+// which the transport uses to send the body again on a retry; that only
+// happens before a response is chosen, so before release.
 func (h *heldBody) open() (io.ReadCloser, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -516,6 +534,10 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		out.GetBody, out.ContentLength = held.open, held.size
 	}
 	if err == nil {
+		// First, so that the gateway's own headers always win.
+		for name, value := range provider.Headers {
+			out.Header.Set(name, value)
+		}
 		out.Header.Set("Content-Type", "application/json")
 		if key != "" {
 			out.Header.Set("Authorization", "Bearer "+key)
@@ -538,9 +560,12 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 
 	result := &response{Response: res, ctx: ctx, cancel: cancel}
 	fail.status, fail.upstreamID = res.StatusCode, upstreamID(res.Header)
-	if retriable(res.StatusCode) {
+	redirect := res.StatusCode/100 == 3 // never followed: see New
+	if redirect || retriable(res.StatusCode) {
 		fail.reason = strconv.Itoa(res.StatusCode)
 		switch {
+		case redirect:
+			fail.class = "redirect"
 		case res.StatusCode == http.StatusTooManyRequests:
 			fail.class = "rate_limited"
 		case res.StatusCode >= 500:
@@ -826,7 +851,7 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		// The client left: that says nothing about the provider. The class
 		// keeps the attempt out of the usage coverage.
 		attempt.Class, rec.Outcome = "canceled", metrics.OutcomeCanceled
-	case res.StatusCode < 400:
+	case res.StatusCode < 300:
 		rec.Outcome = metrics.OutcomeSuccess
 	default:
 		// A client error the other targets would repeat, forwarded as it is.
@@ -845,7 +870,7 @@ func (p *Proxy) cooldown(cfg *config.Config, target config.Target, f *failure) {
 		if d = f.retryAfter; d == 0 {
 			d = cfg.Cooldown.RateLimit
 		}
-	case f.status >= 500 || f.broken:
+	case f.status >= 500 || f.status/100 == 3 || f.broken:
 		d = cfg.Cooldown.Error
 	}
 	if d <= 0 {

@@ -1353,3 +1353,32 @@ func TestMonitoringRefusalDoesNotWaitForBody(t *testing.T) {
 	}
 	wantClosedWithin(t, conn, 3*time.Second)
 }
+
+// A reload with a forbidden header fails: the previous config stays, and keeps
+// sending its own headers.
+func TestForbiddenHeaderOnReload(t *testing.T) {
+	var title atomic.Value
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		title.Store(r.Header.Get("X-Title"))
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{}]}`)
+	}))
+	t.Cleanup(up.Close)
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	withHeaders := func(headers string) string {
+		return strings.Replace(yamlFor(up.URL, "x", ""), "TEST_PROVIDER_KEY", "TEST_PROVIDER_KEY, headers: "+headers, 1)
+	}
+	s, ts, path := setup(t, withHeaders("{X-Title: gollm}"))
+
+	writeConfig(t, path, withHeaders("{X-Title: other, host: s3cret}"))
+	err := s.Reload()
+	if err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("reload: %v", err)
+	}
+	if res, body := chat(t, ts.URL, "", `{"model":"x","messages":[]}`); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if got := title.Load(); got != "gollm" {
+		t.Errorf("X-Title = %v", got)
+	}
+}

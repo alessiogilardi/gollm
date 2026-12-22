@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -259,4 +260,57 @@ func TestParseProtectMonitoring(t *testing.T) {
 	if err != nil || !c.Server.ProtectMonitoring {
 		t.Errorf("enabled: %v %v", c, err)
 	}
+}
+
+func withHeaders(headers string) []byte {
+	return []byte(strings.Replace(minimal, "api_key_env: TEST_GROQ_KEY", "api_key_env: TEST_GROQ_KEY\n    headers: "+headers, 1))
+}
+
+func TestParseProviderHeaders(t *testing.T) {
+	c, err := Parse(withHeaders("{X-Title: gollm, \"x_!#$%&'*+.^`|~-9\": \"a\\tb è\", X-Empty: \"\"}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Providers["groq"].Headers["X-Title"]; got != "gollm" {
+		t.Errorf("X-Title = %q", got)
+	}
+}
+
+// The error names the header and never shows its value.
+func TestParseRejectsHeaders(t *testing.T) {
+	rejected := func(t *testing.T, headers, name string) {
+		t.Helper()
+		_, err := Parse(withHeaders(headers))
+		if err == nil {
+			t.Fatalf("%s was accepted", headers)
+		}
+		if !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: error %q", headers, err)
+		}
+	}
+	for _, name := range []string{
+		"Authorization", "Content-Type", "Content-Length", "Host", "Connection", "Transfer-Encoding",
+		"Upgrade", "Te", "Trailer", "Keep-Alive", "Proxy-Authorization", "Proxy-Connection",
+	} {
+		for _, n := range []string{name, strings.ToLower(name), strings.ToUpper(name)} {
+			rejected(t, "{"+n+": s3cret}", n)
+		}
+	}
+	for _, name := range []string{"", "X Title", "X:Title", "X/Title", "Título", "X\nY"} {
+		quoted := strconv.Quote(name)
+		rejected(t, "{"+quoted+": s3cret}", "header")
+	}
+	for _, value := range []string{`"s3cret\r\nX-Other: 1"`, `"s3cret\n"`, `"s3cret\0"`, `"s3cret\x7f"`} {
+		rejected(t, "{X-Title: "+value+"}", "X-Title")
+	}
+	// Shapes the YAML decoder itself refuses, quoting the start of the value.
+	for _, headers := range []string{"s3cret", "X-Key:s3cret", "[s3cret]", "{X-Title: [s3cret]}", "{X-Title: {a: s3cret}}"} {
+		_, err := Parse(withHeaders(headers))
+		if err == nil || !strings.Contains(err.Error(), "headers") || strings.Contains(err.Error(), "s3c") ||
+			strings.Contains(err.Error(), "X-Key:") {
+			t.Errorf("%s: error %v", headers, err)
+		}
+	}
+	// The same header twice: which value wins would be random.
+	rejected(t, "{X-Title: s3cret, x-title: s3cret}", "-")
 }

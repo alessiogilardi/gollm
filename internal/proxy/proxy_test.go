@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2016,30 +2017,104 @@ func TestEarlyReplyStillGetsWholeBody(t *testing.T) {
 	}
 }
 
-// A redirect sends the body again through GetBody: the same bytes.
-func TestRedirectResendsSameBody(t *testing.T) {
-	var mu sync.Mutex
-	var bodies [][]byte
-	u := &upstream{Server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		bodies = append(bodies, b)
-		mu.Unlock()
-		if r.URL.Path == "/v1/chat/completions" {
-			http.Redirect(w, r, "/v1/moved", http.StatusTemporaryRedirect)
-			return
-		}
-		status(200, okBody)(w, r)
-	}))}
-	t.Cleanup(u.Close)
+// A redirect is never followed: the headers and the key must not reach
+// another destination. It is a failed attempt, before any byte to the client.
+func TestRedirectNotFollowed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		code     int
+		body     string
+		location func(other string) string
+	}{
+		{"302", http.StatusFound, req, func(o string) string { return o + "/steal?secret-loc" }},
+		{"307 streaming", http.StatusTemporaryRedirect, streamReq, func(o string) string { return o + "/steal?secret-loc" }},
+		// The client parses Location before asking whether to follow it, and
+		// its error would quote the value.
+		{"unparseable Location", http.StatusFound, req, func(string) string { return "http://%zz/secret-loc" }},
+		{"no Location", http.StatusFound, req, func(string) string { return "" }},
+		{"304", http.StatusNotModified, req, func(string) string { return "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stolen atomic.Int32
+			other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { stolen.Add(1) }))
+			t.Cleanup(other.Close)
+			first := fake(t, func(w http.ResponseWriter, r *http.Request) {
+				if loc := tc.location(other.URL); loc != "" {
+					w.Header().Set("Location", loc)
+				}
+				w.WriteHeader(tc.code)
+				io.WriteString(w, "secret-body")
+			})
+			second := fake(t, status(200, okBody))
+			g := start(t, "", true, first, second)
+			res, out := g.post(t, tc.body)
+			if res.StatusCode != 200 || out != okBody {
+				t.Fatalf("%d %s", res.StatusCode, out)
+			}
+			a := g.request(t).Attempts[0]
+			if a.Class != "redirect" || a.Status != tc.code || a.Error != strconv.Itoa(tc.code) {
+				t.Errorf("attempt = %+v", a)
+			}
+			if stolen.Load() != 0 {
+				t.Errorf("the redirect was followed %d times", stolen.Load())
+			}
+			if g.rt.Remaining(router.Key{Provider: "p0", Model: "real0"}) <= 0 {
+				t.Error("no cooldown after a redirect")
+			}
+		})
+	}
+}
+
+// With no other target the client gets a gateway error that says nothing about
+// where the provider pointed.
+func TestRedirectWithoutFailover(t *testing.T) {
+	u := fake(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://%zz/secret-loc")
+		w.WriteHeader(http.StatusFound)
+		io.WriteString(w, "secret-body")
+	})
 	g := start(t, "", false, u)
-	if res, out := g.post(t, req); res.StatusCode != 200 || out != okBody {
+	res, out := g.post(t, req)
+	if res.StatusCode != http.StatusBadGateway || strings.Contains(out, "secret") || res.Header.Get("Location") != "" {
+		t.Errorf("%d %s %q", res.StatusCode, out, res.Header.Get("Location"))
+	}
+}
+
+// A provider's headers go to that provider only, on every attempt, and do not
+// replace the ones the gateway sets.
+func TestProviderHeaders(t *testing.T) {
+	var got [2]atomic.Value
+	handler := func(i, code int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			got[i].Store(r.Header.Clone())
+			status(code, okBody)(w, r)
+		}
+	}
+	p0, p1 := fake(t, handler(0, 500)), fake(t, handler(1, 200))
+	t.Setenv("KEY_A", "secret-a")
+	cfg, err := config.Parse(fmt.Appendf(nil, `
+providers:
+  p0: {base_url: %s/v1, api_key_env: KEY_A, headers: {x-title: gollm, HTTP-Referer: "http://example.test"}}
+  p1: {base_url: %s/v1, api_key_env: KEY_A}
+aliases:
+  x: {failover: true, targets: [{provider: p0, model: a}, {provider: p1, model: b}]}
+`, p0.URL, p1.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := serve(t, func() *config.Config { return cfg })
+	if res, out := g.post(t, req); res.StatusCode != 200 {
 		t.Fatalf("%d %s", res.StatusCode, out)
 	}
-	mu.Lock() // the HTTP round trip is no happens-before edge for the race detector
-	defer mu.Unlock()
-	if len(bodies) != 2 || len(bodies[0]) == 0 || !bytes.Equal(bodies[0], bodies[1]) {
-		t.Errorf("bodies = %q", bodies)
+	h0, h1 := got[0].Load().(http.Header), got[1].Load().(http.Header)
+	if h0.Get("X-Title") != "gollm" || h0.Get("HTTP-Referer") != "http://example.test" {
+		t.Errorf("p0 got %v", h0)
+	}
+	if h0.Get("Authorization") != "Bearer secret-a" || h0.Get("Content-Type") != "application/json" {
+		t.Errorf("p0 got %v", h0)
+	}
+	if h1.Get("X-Title") != "" || h1.Get("HTTP-Referer") != "" {
+		t.Errorf("p1 got the headers of p0: %v", h1)
 	}
 }
 

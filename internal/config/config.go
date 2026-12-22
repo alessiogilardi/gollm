@@ -150,9 +150,62 @@ type Provider struct {
 	BaseURL      string `yaml:"base_url"`
 	APIKeyEnv    string `yaml:"api_key_env"`
 	IncludeUsage bool   `yaml:"include_usage"`
+	// Headers are sent with every request to this provider. The values may
+	// be secrets: they appear in no message.
+	Headers Headers `yaml:"headers"`
 	// Timeouts override the global ones, field by field.
 	Timeouts *TimeoutOverrides `yaml:"timeouts"`
 	resolved Timeouts          // set by validate
+}
+
+// Headers maps a header name to its value.
+type Headers map[string]string
+
+// UnmarshalYAML replaces the decoder's error, which quotes the start of a
+// value of the wrong shape: here that may be a secret.
+func (h *Headers) UnmarshalYAML(node *yaml.Node) error {
+	if err := node.Decode((*map[string]string)(h)); err != nil {
+		return fmt.Errorf("line %d: headers must map each header name, written once, to a string", node.Line)
+	}
+	return nil
+}
+
+// forbiddenHeaders belong to the gateway or to the connection.
+var forbiddenHeaders = []string{
+	"Authorization", "Content-Type", "Content-Length", "Host", "Connection", "Transfer-Encoding",
+	"Upgrade", "Te", "Trailer", "Keep-Alive", "Proxy-Authorization", "Proxy-Connection",
+}
+
+// validateHeaders checks the static headers of a provider. Its errors name a
+// header and never show a value.
+func (p Provider) validateHeaders() error {
+	seen := map[string]string{} // lower-case name -> name as written
+	for _, name := range slices.Sorted(maps.Keys(p.Headers)) {
+		// Cut at the first other byte: in a mistyped "name:value" what
+		// follows is the value.
+		if i := strings.IndexFunc(name, notTokenChar); i >= 0 || name == "" {
+			return fmt.Errorf("headers: name starting %q is not a valid HTTP header name", name[:max(i, 0)])
+		}
+		if slices.ContainsFunc(forbiddenHeaders, func(f string) bool { return strings.EqualFold(f, name) }) {
+			return fmt.Errorf("headers: %s cannot be set", name)
+		}
+		lower := strings.ToLower(name)
+		if other, ok := seen[lower]; ok {
+			return fmt.Errorf("headers: %s and %s are the same header", other, name)
+		}
+		seen[lower] = name
+		// net/http would refuse such a value at every request.
+		if strings.ContainsFunc(p.Headers[name], func(r rune) bool { return r < ' ' && r != '\t' || r == 0x7f }) {
+			return fmt.Errorf("headers: the value of %s contains a control character", name)
+		}
+	}
+	return nil
+}
+
+// notTokenChar says whether r cannot be part of an HTTP token (RFC 9110).
+func notTokenChar(r rune) bool {
+	return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+		strings.ContainsRune("!#$%&'*+-.^_`|~", r))
 }
 
 // Alias is a logical model name.
@@ -255,6 +308,9 @@ func (c *Config) validate() error {
 			u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			// The value is not echoed: it could contain a credential.
 			return fmt.Errorf("provider %q: base_url must be a plain http(s) URL, without credentials or query", name)
+		}
+		if err := p.validateHeaders(); err != nil {
+			return fmt.Errorf("provider %q: %w", name, err)
 		}
 		p.BaseURL = strings.TrimRight(p.BaseURL, "/")
 		p.resolved = c.Timeouts.over(p.Timeouts)
