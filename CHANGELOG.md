@@ -1,5 +1,36 @@
 # CHANGELOG
 
+## v0.4.0 (2026-12-22)
+
+### Features
+
+- ✨ Append the request ID to gateway error messages ([`182dca9`](https://github.com/alessiogilardi/gollm/commit/182dca93b76dcfbe584c970bcbaad7f6e8af82bc))
+- ✨ Add /readyz based on keys and cooldowns ([`4be19f8`](https://github.com/alessiogilardi/gollm/commit/4be19f874bcf35966c5556893f3557a56a7866ec))
+- ✨ Add static per-provider headers and never follow upstream redirects ([`54234c5`](https://github.com/alessiogilardi/gollm/commit/54234c5e4f69f61c60bb334721753d0985a47f12))
+- ✨ Name clients by their keys and count requests per client ([`332090a`](https://github.com/alessiogilardi/gollm/commit/332090aa87667257fb83533453ba19930e56ae4f))
+- ✨ Add server.passthrough and declared unsupported capabilities per target ([`09fbf7b`](https://github.com/alessiogilardi/gollm/commit/09fbf7b2c4716c989f51ca6f43e82e3b281e6826))
+- ✨ Add when_all_cooling: refuse to answer at once when every target cools down ([`892c5c8`](https://github.com/alessiogilardi/gollm/commit/892c5c8a08621e9634aa060eb7b25dfafe59f7e1))
+- ✨ Key cooldowns by provider and model and show the router's active cooldowns ([`6e15547`](https://github.com/alessiogilardi/gollm/commit/6e155477e8a5d568d2d552d2e4b97dedbaa558d1))
+
+### Bug Fixes
+
+- 🐛 Show client names that match prototype properties ([`bb37547`](https://github.com/alessiogilardi/gollm/commit/bb3754753675b19e2562736fb5259aed5108c35d))
+- 🐛 Forbid Content-Encoding and Expect among provider headers ([`3975499`](https://github.com/alessiogilardi/gollm/commit/39754994351622173b21184ac13d5a16be883105))
+- 🐛 Keep last_cooldown_until as the latest recorded cooldown ([`108c0c1`](https://github.com/alessiogilardi/gollm/commit/108c0c175df5298bad27d018cf01f270a2654fbd))
+- 🐛 Forbid idempotency keys and X-Request-ID among provider headers ([`dd8542f`](https://github.com/alessiogilardi/gollm/commit/dd8542f86608435687a3d345998b16b399288476))
+- 🐛 Judge a pinned alias by its first target in /readyz ([`8d2c235`](https://github.com/alessiogilardi/gollm/commit/8d2c235e5f52ccf7c4a954af2a79ff0a1bf2eb4d))
+- 🐛 Forbid Accept-Encoding among provider headers ([`ac099fa`](https://github.com/alessiogilardi/gollm/commit/ac099faaa6d057c2f24a770410ffa2a47646418b))
+- 🐛 Rotate over compatible targets only and match capability keys exactly ([`30bfa32`](https://github.com/alessiogilardi/gollm/commit/30bfa32995bb4ab21fa03832f0606d3351fe536a))
+- 🩹 Suggest only aliases for an unknown model when passthrough is disabled ([`b704da1`](https://github.com/alessiogilardi/gollm/commit/b704da18867a8f07123a602c3a6f9bb10a91965d))
+
+### Security
+
+- 🔒️ Add server.protect_monitoring for /stats and /metrics with a dashboard login ([`43878ae`](https://github.com/alessiogilardi/gollm/commit/43878aeb173c629b2baf58f2a39d9739328fa2a8))
+
+### Performance
+
+- ⚡️ Detect capabilities without allocating and keep a round-robin turn per set of needs ([`6e10530`](https://github.com/alessiogilardi/gollm/commit/6e105300d8cd1cd7f61ec2f4bf1f39771363ddd4))
+
 ## v0.3.0 (2026-12-22)
 
 ### Features
