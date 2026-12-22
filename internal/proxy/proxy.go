@@ -330,7 +330,7 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	}
 	w.WriteHeader(res.StatusCode)
 
-	// The content is never parsed: only the last bytes are kept, for "usage".
+	// Only the last bytes are kept and parsed, for "usage" and for errors.
 	var tail tailBuffer
 	flusher := http.NewResponseController(w)
 	chunk, eof := res.first, res.eof
@@ -389,6 +389,13 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		// Abort the connection, so the client does not take a truncated
 		// answer for a complete one.
 		panic(http.ErrAbortHandler)
+	}
+	// An error inside a successful answer: it was forwarded as it is, so the
+	// connection ends normally, but the attempt failed.
+	if res.StatusCode < 300 && tail.streamError(isSSE(res.Header), !tail.trimmed) {
+		attempt.Error = "upstream stream error"
+		p.cooldown(cfg, target, &failure{})
+		slog.Warn("upstream stream error", "provider", target.Provider, "model", target.Model)
 	}
 	p.metrics.Record(attempt)
 }

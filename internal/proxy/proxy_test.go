@@ -776,3 +776,87 @@ func TestTimersDoNotLeak(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+const errorEvent = `data: {"error":{"message":"x"}}` + "\n\n"
+
+func TestStreamError(t *testing.T) {
+	for in, want := range map[string]bool{
+		`data: {"error":{"message":"overloaded","code":502}}` + "\n\n":              true,
+		`data: {"choices":[{"finish_reason":"error"}],"error":{"code":1}}` + "\n\n": true,
+		`data: {"choices":[{"finish_reason":"error"}]}` + "\n\n":                    false,
+		`data: {"error":null}` + "\n\n":                                             false,
+		`data: {"error":"overloaded"}` + "\n\n":                                     false,
+		`data: {"metadata":{"error":{"code":1}}}` + "\n\n":                          false,
+		`data: {"choices":[{"delta":{"content":"the \"error\": {x}"}}]}` + "\n\n":   false,
+		`data:{"error":{}}` + "\r\n\r\n":                                            true,
+	} {
+		var tb tailBuffer
+		tb.add([]byte(in))
+		if tb.streamError(true, true) != want {
+			t.Errorf("%s", in)
+		}
+	}
+}
+
+func TestStreamErrorIgnoresContent(t *testing.T) {
+	const body = `{"choices":[{"message":{"content":"error: none, \"error\": {}"}}]}`
+	g := start(t, "", false, fake(t, status(200, body)))
+	if _, got := g.post(t, req); got != body {
+		t.Fatalf("body = %s", got)
+	}
+	g.Close() // waits for the handler, which records after the response ends
+	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
+		t.Errorf("error = %q", got)
+	}
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("the target must not be cooled down")
+	}
+}
+
+func TestStreamErrorOutsideWindow(t *testing.T) {
+	var tb tailBuffer
+	tb.add([]byte(errorEvent))
+	event := []byte(`data: {"choices":[{"delta":{"content":"` + strings.Repeat("a", 1000) + `"}}]}` + "\n\n")
+	for n := 0; n < 40<<10; n += len(event) {
+		tb.add(event)
+	}
+	if tb.streamError(true, !tb.trimmed) {
+		t.Error("an error before the kept tail cannot be seen")
+	}
+}
+
+func TestStreamErrorIsRecorded(t *testing.T) {
+	const body = `data: {"choices":[]}` + "\n\n" + errorEvent
+	g := start(t, "", false, fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, `data: {"choices":[]}`+"\n\n")
+		flush()
+		io.WriteString(w, errorEvent)
+	})))
+	// post fails the test if the connection is aborted.
+	if res, got := g.post(t, streamReq); res.StatusCode != 200 || got != body {
+		t.Fatalf("%d %q", res.StatusCode, got)
+	}
+	g.Close()
+	if got := g.reg.Snapshot().Recent[0].Error; got != "upstream stream error" {
+		t.Errorf("error = %q", got)
+	}
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("the target must be cooled down")
+	}
+}
+
+func TestStreamErrorAtBoundary(t *testing.T) {
+	// The trim keeps the last tailSize bytes: here they start exactly at the
+	// error event, or in the middle of a line that looks like one.
+	for before, want := range map[string]bool{"\n": true, "x": false} {
+		var tb tailBuffer
+		tb.add([]byte(strings.Repeat("a", tailSize+100) + before +
+			errorEvent + strings.Repeat("\n", tailSize-len(errorEvent))))
+		if !tb.trimmed || len(tb.b) != tailSize {
+			t.Fatalf("not trimmed: %d", len(tb.b))
+		}
+		if tb.streamError(true, false) != want {
+			t.Errorf("after %q: want %v", before, want)
+		}
+	}
+}

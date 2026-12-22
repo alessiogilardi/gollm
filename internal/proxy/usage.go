@@ -10,12 +10,17 @@ const tailSize = 16 << 10
 // tailBuffer keeps the last bytes of a response. The "usage" object is at the
 // end, both in a JSON answer and in the last chunks of a stream, so there is
 // no need to parse (or keep in memory) the whole content.
-type tailBuffer struct{ b []byte }
+type tailBuffer struct {
+	b           []byte
+	trimmed     bool // the start of the response was dropped
+	atLineStart bool // what is kept starts at the beginning of a line
+}
 
 func (t *tailBuffer) add(p []byte) {
 	t.b = append(t.b, p...)
 	// Trim only now and then, to avoid moving memory at every chunk.
 	if len(t.b) > 2*tailSize {
+		t.trimmed, t.atLineStart = true, t.b[len(t.b)-tailSize-1] == '\n'
 		t.b = t.b[:copy(t.b, t.b[len(t.b)-tailSize:])]
 	}
 }
@@ -43,4 +48,38 @@ func (t *tailBuffer) usage() (prompt, completion int64) {
 		}
 		rest = rest[:i]
 	}
+}
+
+// streamError reports whether the provider sent an error inside the response:
+// an object with a top-level "error" object. With sse the kept "data:" lines are
+// examined, so an error followed by much more data is not seen. Otherwise the
+// whole body is needed: complete says that nothing of it was dropped.
+func (t *tailBuffer) streamError(sse, complete bool) bool {
+	if !sse {
+		return complete && hasError(t.b)
+	}
+	rest := t.b
+	if t.trimmed && !t.atLineStart {
+		_, rest, _ = bytes.Cut(rest, []byte("\n")) // drop the partial line
+	}
+	for len(rest) > 0 {
+		var line []byte
+		line, rest, _ = bytes.Cut(rest, []byte("\n"))
+		if data, found := bytes.CutPrefix(line, []byte("data:")); found && hasError(data) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasError(object []byte) bool {
+	// Most lines do not mention an error: do not decode them.
+	if !bytes.Contains(object, []byte(`"error"`)) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(object, &fields) != nil {
+		return false
+	}
+	return bytes.HasPrefix(fields["error"], []byte("{"))
 }
