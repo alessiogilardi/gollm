@@ -234,7 +234,8 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	events := ok && isSSE(res.Header)
 	timer = time.AfterFunc(cfg.Timeouts.FirstData, func() { cancel(errFirstDataTimeout) })
 	buf := make([]byte, bufferSize)
-	n, line, found, limit := 0, 0, false, false // line: start of the last incomplete line
+	n, found, limit := 0, false, false
+	var scan sseScan
 	for {
 		var m int
 		m, err = res.Body.Read(buf[n:])
@@ -246,10 +247,9 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 			// does not depend on how the bytes were split into reads. Past the
 			// limit, only an incomplete line that started within it and may
 			// still turn out to be "data:" is worth waiting for.
-			i := dataLine(buf[line:n], line == 0)
-			found = i >= 0 && line+i <= maxHeldBytes
-			line += lineStart(buf[line:n])
-			limit = !found && (i >= 0 || n > maxHeldBytes && !maybeData(buf[line:n], line))
+			i := scan.next(buf[:n])
+			found = i >= 0 && i <= maxHeldBytes
+			limit = !found && (i >= 0 || n > maxHeldBytes && !maybeData(buf[scan.line:n], scan.line))
 		}
 		if found || limit || err != nil {
 			break
@@ -298,26 +298,46 @@ var bom = []byte("\uFEFF")
 
 var dataField = []byte("data:")
 
-// dataLine returns the offset in b of the first "data:" line, or -1. b starts
-// at the beginning of a line, and the line does not need to be complete. In
-// SSE a line ends at CR, LF or CRLF; start says that b is the start of the
-// stream, where a BOM is ignored.
-func dataLine(b []byte, start bool) int {
-	i := 0
-	if start && bytes.HasPrefix(b, bom) {
-		i = len(bom)
-	}
-	for i < len(b) {
-		if bytes.HasPrefix(b[i:], dataField) {
-			return i
+// sseScan finds the first "data:" line of a stream that arrives in reads.
+// Each byte is looked at once, apart from the first few of a line, which are
+// looked at again while they could still be the start of "data:".
+type sseScan struct {
+	line    int  // start of the last incomplete line
+	pos     int  // bytes before pos have been examined
+	notData bool // the line at line is known not to be a "data:" line
+}
+
+// next returns the offset of the first "data:" line in b, the stream so far,
+// or -1. Each call gets the bytes of the previous one plus those just read.
+// In SSE a line ends at CR, LF or CRLF, and a BOM may open the stream.
+func (s *sseScan) next(b []byte) int {
+	for {
+		if !s.notData {
+			start, rest := s.line, b[s.line:]
+			if start == 0 {
+				if len(rest) < len(bom) && bytes.HasPrefix(bom, rest) {
+					return -1 // maybe the start of a BOM
+				}
+				if bytes.HasPrefix(rest, bom) {
+					start, rest = len(bom), rest[len(bom):]
+				}
+			}
+			if bytes.HasPrefix(rest, dataField) {
+				return start
+			}
+			if bytes.HasPrefix(dataField, rest) {
+				return -1 // too short to tell, and without a line end
+			}
+			s.notData, s.pos = true, max(s.pos, start)
 		}
-		j := bytes.IndexAny(b[i:], "\r\n")
+		j := bytes.IndexAny(b[s.pos:], "\r\n")
 		if j < 0 {
-			break
+			s.pos = len(b)
+			return -1
 		}
-		i += j + 1
+		s.line = s.pos + j + 1
+		s.pos, s.notData = s.line, false
 	}
-	return -1
 }
 
 // maybeData reports whether the incomplete line b, which starts at offset
@@ -328,12 +348,6 @@ func maybeData(b []byte, line int) bool {
 		b = bytes.TrimPrefix(b, bom)
 	}
 	return line <= maxHeldBytes && bytes.HasPrefix(dataField, b)
-}
-
-// lineStart returns the offset in b where its last line starts: after the
-// last CR or LF, or 0.
-func lineStart(b []byte) int {
-	return bytes.LastIndexAny(b, "\r\n") + 1
 }
 
 // headerFailure classifies a failure of the wait for the headers. The timer

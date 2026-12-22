@@ -408,23 +408,49 @@ func TestIsSSE(t *testing.T) {
 	}
 }
 
-func TestDataLine(t *testing.T) {
-	for in, want := range map[string]bool{
-		"": false, ": ping\n\n": false, "\n\r\n": false, "data: {}\n": true,
-		": ping\n\ndata: x\n": true, "da": false, "event: x\ndata: y\n": true,
-		": hb\rdata: x": true, ": hb\r\ndata: x": true, "\uFEFFdata: x": true, "\uFEFF: c\ndata: x": true,
-		"\uFEFF": false, ": c\n\uFEFFdata: x": false,
-	} {
-		if (dataLine([]byte(in), true) >= 0) != want {
-			t.Errorf("%q", in)
+// scanAll feeds in to an sseScan in reads of size bytes and returns what the
+// first read that finds data returns, or -1.
+func scanAll(in string, size int) int {
+	var s sseScan
+	for n := min(size, len(in)); ; n = min(n+size, len(in)) {
+		if i := s.next([]byte(in[:n])); i >= 0 || n == len(in) {
+			return i
 		}
 	}
-	// A BOM is ignored only at the start of the stream.
-	if dataLine([]byte("\uFEFFdata: x"), false) >= 0 {
-		t.Error("BOM in the middle of the stream")
+}
+
+func TestSSEScan(t *testing.T) {
+	for in, want := range map[string]int{
+		"": -1, ": ping\n\n": -1, "\n\r\n": -1, "data: {}\n": 0,
+		": ping\n\ndata: x\n": 8, "da": -1, "event: x\ndata: y\n": 9,
+		": hb\rdata: x": 5, ": hb\r\ndata: x": 6, "\uFEFFdata: x": 3, "\uFEFF: c\ndata: x": 7,
+		"\uFEFF: c\r\ndata: x": 8, "\uFEFF": -1, "\uFEFFda": -1,
+		// A BOM is ignored only at the start of the stream.
+		": c\n\uFEFFdata: x": -1, ": c\r\uFEFFdata: x": -1,
+	} {
+		for _, size := range []int{len(in) + 1, 1, 2, 3} {
+			if got := scanAll(in, size); got != want {
+				t.Errorf("%q in reads of %d: %d, want %d", in, size, got, want)
+			}
+		}
 	}
-	if i := dataLine([]byte("\uFEFF: c\r\ndata: x"), true); i != 8 {
-		t.Errorf("offset = %d, want 8", i)
+}
+
+// Each byte is examined once: a long comment that arrives one byte at a time
+// must not be scanned again at every read. The bytes already passed are
+// overwritten with data lines, which a second look would find.
+func TestSSEScanReadsEachByteOnce(t *testing.T) {
+	const poison = "\ndata:"
+	b := []byte(": ")
+	var s sseScan
+	for i := range 4 << 10 {
+		if s.next(b) >= 0 {
+			t.Fatalf("after %d bytes: data found in bytes already examined", len(b))
+		}
+		if len(b) > len(dataField) {
+			b[len(b)-1] = poison[i%len(poison)]
+		}
+		b = append(b, '.')
 	}
 }
 
