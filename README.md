@@ -73,8 +73,10 @@ Ogni risposta di `POST /v1/chat/completions`, errori compresi (401 e 413 per ese
 `/stats` e nel log per richiesta; un `X-Request-ID` inviato dal client viene ignorato.
 
 Quando inoltra la risposta di un provider che manda `X-Request-Id`, il gateway lo riporta in
-`X-Upstream-Request-ID`. Negli errori generati dal gateway l'header manca: gli ID dei tentativi
-falliti si leggono in `/stats` e nel log.
+`X-Upstream-Request-ID`, tagliato a 128 byte senza spezzare un carattere UTF-8: lo stesso valore
+che finisce in `/stats` e nel log, che così restano limitati anche con un provider che manda ID
+enormi. Negli errori generati dal gateway l'header manca: gli ID dei tentativi falliti si leggono
+in `/stats` e nel log.
 
 > **Attenzione, cambio di comportamento:** `X-Request-Id` non contiene più l'ID del provider ma
 > quello del gateway (i nomi degli header non distinguono maiuscole e minuscole). Chi usava quel
@@ -433,7 +435,7 @@ Accanto ai campi di sempre (`uptime_seconds`, `providers`, `targets`, `recent`, 
 | `evicted_requests` | quante richieste sono uscite da `requests` per far posto alle nuove |
 
 I tentativi, in `requests[].attempts`, `recent` e `rate_limits`, hanno in più `seq` (da 1 dentro
-la richiesta), `upstream_id` (l'`X-Request-Id` del provider), `prompt_known`, `completion_known`,
+la richiesta), `upstream_id` (l'`X-Request-Id` del provider, al massimo 128 byte), `prompt_known`, `completion_known`,
 `usage` e, se non sono riusciti, `class`: `rate_limited`, `http_4xx`, `http_5xx`,
 `timeout_header`, `timeout_first_data`, `timeout_idle`, `network`, `missing_key`,
 `stream_interrupted`, `stream_error` o `canceled`. Nei tentativi di una richiesta

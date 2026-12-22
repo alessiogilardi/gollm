@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alessiogilardi/gollm/internal/config"
 	"github.com/alessiogilardi/gollm/internal/metrics"
@@ -1466,4 +1467,26 @@ func (w *cancelOnLastWrite) Write(b []byte) (int, error) {
 		w.cancel()
 	}
 	return n, err
+}
+
+// A provider's request ID is kept short, whole runes only, on every path.
+func TestUpstreamIDIsCapped(t *testing.T) {
+	long := "a" + strings.Repeat("é", 512) // a cut at 128 bytes falls inside a rune
+	g := start(t, "", true, fake(t, withID(long, status(500, "{}"))), fake(t, withID(long, status(200, okBody))))
+	res, body := g.post(t, req)
+	if res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if h := res.Header.Get("X-Upstream-Request-ID"); len(h) > 128 || !strings.HasPrefix(long, h) {
+		t.Errorf("header of %d bytes", len(h))
+	}
+	rec := g.request(t)
+	if len(rec.Attempts) != 2 {
+		t.Fatalf("request = %+v", rec)
+	}
+	for _, a := range rec.Attempts {
+		if id := a.UpstreamID; len(id) > 128 || len(id) < 120 || !utf8.ValidString(id) || !strings.HasPrefix(long, id) {
+			t.Errorf("attempt %d: ID of %d bytes, valid UTF-8 %v", a.Seq, len(id), utf8.ValidString(id))
+		}
+	}
 }

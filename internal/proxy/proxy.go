@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alessiogilardi/gollm/internal/config"
 	"github.com/alessiogilardi/gollm/internal/metrics"
@@ -100,7 +101,7 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 			// The client left: that says nothing about the provider, so the
 			// attempt enters only the logical request.
 			if res != nil {
-				attempt.Status, attempt.UpstreamID = res.StatusCode, res.Header.Get("X-Request-Id")
+				attempt.Status, attempt.UpstreamID = res.StatusCode, upstreamID(res.Header)
 				res.close()
 			} else if fail != nil {
 				attempt.Status, attempt.UpstreamID = fail.status, fail.upstreamID
@@ -225,6 +226,25 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, limit int64) (request
 	return req, nil
 }
 
+// maxUpstreamID bounds the provider's request ID kept in the metrics: the
+// header comes from outside and could be megabytes long.
+const maxUpstreamID = 128
+
+// upstreamID returns the provider's X-Request-Id, cut to maxUpstreamID bytes
+// at a rune boundary.
+func upstreamID(h http.Header) string {
+	id := h.Get("X-Request-Id")
+	if len(id) <= maxUpstreamID {
+		return id
+	}
+	// Back to the start of the rune the cut falls in, so no rune is split.
+	end := maxUpstreamID
+	for end > 0 && !utf8.RuneStart(id[end]) {
+		end--
+	}
+	return id[:end]
+}
+
 // failure is an attempt after which the next target can be tried.
 type failure struct {
 	target     config.Target
@@ -313,7 +333,7 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	}
 
 	result := &response{Response: res, ctx: ctx, cancel: cancel}
-	fail.status, fail.upstreamID = res.StatusCode, res.Header.Get("X-Request-Id")
+	fail.status, fail.upstreamID = res.StatusCode, upstreamID(res.Header)
 	if retriable(res.StatusCode) {
 		fail.reason = strconv.Itoa(res.StatusCode)
 		switch {
@@ -508,7 +528,8 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		}
 	}
 	// The provider's ID has its own header: X-Request-Id is the gateway's.
-	attempt.UpstreamID = res.Header.Get("X-Request-Id")
+	// The client gets the capped ID, the same one the metrics keep.
+	attempt.UpstreamID = upstreamID(res.Header)
 	if attempt.UpstreamID != "" {
 		w.Header().Set("X-Upstream-Request-ID", attempt.UpstreamID)
 	}
