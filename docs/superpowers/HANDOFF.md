@@ -51,7 +51,7 @@ Sessione del 21–22 dicembre 2026. **Fasi 0–3** pushate (`v0.0.0`–`v0.3.0`)
   - **nomi di client:** non possono iniziare con `_`;
   - **401:** contati sotto `_default`;
   - **`/readyz`:** mostra senza chiave i nomi degli alias non serviti.
-- Da fare dall'utente: controllo nel browser del login della dashboard con `protect_monitoring`.
+- Controllo nel browser del login della dashboard: non fatto, l'utente non usa `protect_monitoring`.
 - Imprecisioni rimandate (32): le principali sono
   - soglie di tempo strette nei test;
   - un costo doppio di analisi per chiavi JSON con escape;
