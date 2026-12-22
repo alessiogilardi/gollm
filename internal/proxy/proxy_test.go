@@ -1944,6 +1944,7 @@ func liveHeap() uint64 {
 func TestEncodedBodyFreedDuringRelay(t *testing.T) {
 	const size = 16 << 20
 	release := make(chan struct{})
+	defer close(release) // also on a failure, or the server's Close would wait
 	u := &upstream{Server: httptest.NewServer(sse(func(w io.Writer, flush func(), r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		io.WriteString(w, "data: {\"choices\":[]}\n\n")
@@ -1967,7 +1968,7 @@ func TestEncodedBodyFreedDuringRelay(t *testing.T) {
 	}
 	// The gateway is now in relay, waiting for the next chunk.
 	during := liveHeap()
-	close(release)
+	runtime.KeepAlive(body) // in both samples, so it cannot offset a retained copy
 	grown := int64(during) - int64(before)
 	t.Logf("live heap grew by %.1f MiB", float64(grown)/(1<<20))
 	if grown > size/4 {
