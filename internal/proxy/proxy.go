@@ -240,8 +240,8 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		m, err = res.Body.Read(buf[n:])
 		n += m
 		if events {
-			found = hasData(buf[line:n])
-			line += bytes.LastIndexByte(buf[line:n], '\n') + 1
+			found = hasData(buf[line:n], line == 0)
+			line += lineStart(buf[line:n])
 		} else {
 			found = n > 0
 		}
@@ -287,10 +287,25 @@ func isSSE(h http.Header) bool {
 	return strings.EqualFold(media, "text/event-stream")
 }
 
+// bom is the UTF-8 byte order mark, which SSE allows at the start of a stream.
+var bom = []byte("\uFEFF")
+
 // hasData reports whether b, which starts at the beginning of a line, has a
-// "data:" line. The line does not need to be complete.
-func hasData(b []byte) bool {
-	return bytes.HasPrefix(b, []byte("data:")) || bytes.Contains(b, []byte("\ndata:"))
+// "data:" line. The line does not need to be complete. In SSE a line ends at
+// CR, LF or CRLF; start says that b is the start of the stream, where a BOM
+// is ignored.
+func hasData(b []byte, start bool) bool {
+	if start {
+		b = bytes.TrimPrefix(b, bom)
+	}
+	return bytes.HasPrefix(b, []byte("data:")) ||
+		bytes.Contains(b, []byte("\ndata:")) || bytes.Contains(b, []byte("\rdata:"))
+}
+
+// lineStart returns the offset in b where its last line starts: after the
+// last CR or LF, or 0.
+func lineStart(b []byte) int {
+	return bytes.LastIndexAny(b, "\r\n") + 1
 }
 
 // headerFailure classifies a failure of the wait for the headers. The timer

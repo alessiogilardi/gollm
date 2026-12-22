@@ -20,7 +20,8 @@ func (t *tailBuffer) add(p []byte) {
 	t.b = append(t.b, p...)
 	// Trim only now and then, to avoid moving memory at every chunk.
 	if len(t.b) > 2*tailSize {
-		t.trimmed, t.atLineStart = true, t.b[len(t.b)-tailSize-1] == '\n'
+		prev := t.b[len(t.b)-tailSize-1]
+		t.trimmed, t.atLineStart = true, prev == '\n' || prev == '\r'
 		t.b = t.b[:copy(t.b, t.b[len(t.b)-tailSize:])]
 	}
 }
@@ -59,17 +60,29 @@ func (t *tailBuffer) streamError(sse, complete bool) bool {
 		return complete && hasError(t.b)
 	}
 	rest := t.b
-	if t.trimmed && !t.atLineStart {
-		_, rest, _ = bytes.Cut(rest, []byte("\n")) // drop the partial line
+	if !t.trimmed {
+		rest = bytes.TrimPrefix(rest, bom) // allowed at the start of the stream
+	} else if !t.atLineStart {
+		_, rest = cutLine(rest) // drop the partial line
 	}
 	for len(rest) > 0 {
 		var line []byte
-		line, rest, _ = bytes.Cut(rest, []byte("\n"))
+		line, rest = cutLine(rest)
 		if data, found := bytes.CutPrefix(line, []byte("data:")); found && hasError(data) {
 			return true
 		}
 	}
 	return false
+}
+
+// cutLine splits b after its first line, which in SSE ends at CR, LF or CRLF.
+// A CRLF leaves an empty line behind, which is harmless here.
+func cutLine(b []byte) (line, rest []byte) {
+	i := bytes.IndexAny(b, "\r\n")
+	if i < 0 {
+		return b, nil
+	}
+	return b[:i], b[i+1:]
 }
 
 func hasError(object []byte) bool {

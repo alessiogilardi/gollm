@@ -412,9 +412,41 @@ func TestHasData(t *testing.T) {
 	for in, want := range map[string]bool{
 		"": false, ": ping\n\n": false, "\n\r\n": false, "data: {}\n": true,
 		": ping\n\ndata: x\n": true, "da": false, "event: x\ndata: y\n": true,
+		": hb\rdata: x": true, ": hb\r\ndata: x": true, "\uFEFFdata: x": true, "\uFEFF: c\ndata: x": true,
+		"\uFEFF": false, ": c\n\uFEFFdata: x": false,
 	} {
-		if hasData([]byte(in)) != want {
+		if hasData([]byte(in), true) != want {
 			t.Errorf("%q", in)
+		}
+	}
+	// A BOM is ignored only at the start of the stream.
+	if hasData([]byte("\uFEFFdata: x"), false) {
+		t.Error("BOM in the middle of the stream")
+	}
+}
+
+// SSE data after a BOM or a bare CR, also split across reads.
+func TestHasDataLineStarts(t *testing.T) {
+	for _, parts := range [][]string{
+		{"\uFEFFdata: x\n\n"},
+		{"\xEF\xBB", "\xBFdata: x\n\n"},
+		{": hb\rdata: x\n\n"},
+		{": hb\r", "data: x\n\n"},
+		{": hb\r", "\ndata: x\n\n"},
+	} {
+		u := fake(t, sse(func(w io.Writer, flush func(), _ *http.Request) {
+			for i, p := range parts {
+				if i > 0 {
+					time.Sleep(10 * time.Millisecond)
+				}
+				io.WriteString(w, p)
+				flush()
+			}
+		}))
+		g := start(t, shortFirstData, false, u)
+		want := strings.Join(parts, "")
+		if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != want {
+			t.Errorf("%q: %d %q", parts, res.StatusCode, body)
 		}
 	}
 }
@@ -801,6 +833,9 @@ func TestStreamError(t *testing.T) {
 		`data: {"metadata":{"error":{"code":1}}}` + "\n\n":                          false,
 		`data: {"choices":[{"delta":{"content":"the \"error\": {x}"}}]}` + "\n\n":   false,
 		`data:{"error":{}}` + "\r\n\r\n":                                            true,
+		"\uFEFF" + `data: {"error":{}}` + "\n\n":                                    true,
+		`: hb` + "\r" + `data: {"error":{}}` + "\r\r":                               true,
+		`data: {}` + "\r" + `data: {"error":{}}`:                                    true,
 	} {
 		var tb tailBuffer
 		tb.add([]byte(in))
@@ -860,7 +895,7 @@ func TestStreamErrorIsRecorded(t *testing.T) {
 func TestStreamErrorAtBoundary(t *testing.T) {
 	// The trim keeps the last tailSize bytes: here they start exactly at the
 	// error event, or in the middle of a line that looks like one.
-	for before, want := range map[string]bool{"\n": true, "x": false} {
+	for before, want := range map[string]bool{"\n": true, "\r": true, "x": false} {
 		var tb tailBuffer
 		tb.add([]byte(strings.Repeat("a", tailSize+100) + before +
 			errorEvent + strings.Repeat("\n", tailSize-len(errorEvent))))
