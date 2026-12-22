@@ -90,6 +90,8 @@ modelli o variabili. Il gateway non chiama i provider per rispondere.
 Ogni risposta di `POST /v1/chat/completions`, errori compresi (401 e 413 per esempio), porta in
 `X-Request-ID` un ID di 16 caratteri esadecimali generato dal gateway. È lo stesso che compare in
 `/stats` e nel log per richiesta; un `X-Request-ID` inviato dal client viene ignorato.
+Il messaggio di ogni errore generato dal gateway su quell'endpoint finisce con
+`(request <ID>)`, con lo stesso ID: basta copiare il messaggio per ritrovare la richiesta.
 
 Quando inoltra la risposta di un provider che manda `X-Request-Id`, il gateway lo riporta in
 `X-Upstream-Request-ID`, tagliato a 128 byte senza spezzare un carattere UTF-8: lo stesso valore

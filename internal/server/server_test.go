@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alessiogilardi/gollm/internal/config"
 	"github.com/alessiogilardi/gollm/internal/metrics"
 	"github.com/alessiogilardi/gollm/internal/router"
 )
@@ -1476,5 +1477,113 @@ func TestForbiddenHeaderOnReload(t *testing.T) {
 	}
 	if got := title.Load(); got != "gollm" {
 		t.Errorf("X-Title = %v", got)
+	}
+}
+
+// Every error the gateway generates for a chat request ends with the request's
+// ID, the same as X-Request-ID, so a user can quote one string to find it.
+func TestGatewayErrorsCarryRequestID(t *testing.T) {
+	held, _, _ := heldUpstream(t)
+	quota := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(quota.Close)
+	t.Setenv("TEST_GATEWAY_KEY", "gateway-secret")
+	_, ts, _ := setup(t, fmt.Sprintf(`
+server: {api_key_env: TEST_GATEWAY_KEY, max_body_bytes: 2048, max_concurrent: 1, body_timeout: 200ms}
+providers:
+  p: {base_url: %s}
+  q: {base_url: %s}
+aliases:
+  fast: {targets: [{provider: p, model: real}]}
+  text: {targets: [{provider: p, model: real, unsupported: [tools]}]}
+  quota: {when_all_cooling: refuse, targets: [{provider: q, model: real}]}
+`, held.URL, quota.URL))
+
+	const key = "gateway-secret"
+	check := func(code string, res *http.Response, body string) string {
+		t.Helper()
+		var e struct {
+			Error struct{ Message, Code string }
+		}
+		if err := json.Unmarshal([]byte(body), &e); err != nil || e.Error.Code != code {
+			t.Errorf("%s: %d %s", code, res.StatusCode, body)
+			return ""
+		}
+		id := res.Header.Get("X-Request-ID")
+		if !hexID.MatchString(id) || !strings.HasSuffix(e.Error.Message, " (request "+id+")") {
+			t.Errorf("%s: X-Request-ID %q, message %q", code, id, e.Error.Message)
+		}
+		return e.Error.Message
+	}
+	send := func(code, key, body string) string {
+		t.Helper()
+		res, out := chat(t, ts.URL, key, body)
+		return check(code, res, out)
+	}
+
+	send("invalid_api_key", "wrong", `{"model":"fast"}`)
+	send("bad_json", key, `{`)
+	send("missing_model", key, `{}`)
+	send("body_too_large", key, `{"model":"fast","x":"`+strings.Repeat("a", 4096)+`"}`)
+	send("model_not_found", key, `{"model":"nope"}`)
+	send("model_too_long", key, `{"model":"`+strings.Repeat("m", 300)+`"}`)
+	res, body, _, _ := stalledUpload(t, ts.URL, key)
+	check("body_timeout", res, body)
+	send("no_compatible_target", key, `{"model":"text","tools":[{"type":"function"}]}`)
+	waitAdmitted(t, ts.URL, 0)
+	failed := send("all_targets_failed", key, `{"model":"quota"}`)
+	if !strings.Contains(failed, "q/real: ") {
+		t.Errorf("all_targets_failed lost the list of causes: %q", failed)
+	}
+	waitAdmitted(t, ts.URL, 0)
+	send("all_targets_cooling", key, `{"model":"quota"}`)
+	waitAdmitted(t, ts.URL, 0)
+	startStream(t, ts.URL, key)
+	send("gateway_busy", key, `{"model":"fast"}`)
+}
+
+// A reload that moves an alias to another provider applies to the next request;
+// the stream in progress ends whole from the old one.
+func TestProviderSwitchByReload(t *testing.T) {
+	old, release, oldCalls := heldUpstream(t)
+	var newCalls atomic.Int64
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		newCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"from p2"}}]}`)
+	}))
+	t.Cleanup(next.Close)
+	config := func(provider string) string {
+		return fmt.Sprintf(`
+providers:
+  p1: {base_url: %s}
+  p2: {base_url: %s}
+aliases:
+  fast: {targets: [{provider: %s, model: real}]}
+`, old.URL, next.URL, provider)
+	}
+	s, ts, path := setup(t, config("p1"))
+	stream, _ := startStream(t, ts.URL, "")
+
+	writeConfig(t, path, config("p2"))
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if res, body := chat(t, ts.URL, "", `{"model":"fast"}`); res.StatusCode != 200 || !strings.Contains(body, "from p2") {
+		t.Errorf("after reload: %d %s", res.StatusCode, body)
+	}
+	release <- struct{}{}
+	if rest, err := io.ReadAll(stream); err != nil || string(rest) != "\ndata: two\n\n" {
+		t.Errorf("stream: rest = %q %v", rest, err)
+	}
+	if o, n := oldCalls.Load(), newCalls.Load(); o != 1 || n != 1 {
+		t.Errorf("calls: p1 %d, p2 %d, want 1 and 1", o, n)
+	}
+}
+
+func TestExampleConfigsLoad(t *testing.T) {
+	if _, err := config.Load("../../examples/gollmd.yaml"); err != nil {
+		t.Fatal(err)
 	}
 }

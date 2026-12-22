@@ -927,7 +927,11 @@ func (p *Proxy) allFailed(w http.ResponseWriter, rec *metrics.Request, failures 
 }
 
 // WriteError answers in the OpenAI error format, which the SDKs understand.
+// Where the response already has a request ID, the message ends with it.
 func WriteError(w http.ResponseWriter, status int, kind, code, message string) {
+	if id := w.Header().Get("X-Request-ID"); id != "" {
+		message += " (request " + id + ")"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
