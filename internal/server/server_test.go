@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -418,4 +419,167 @@ func TestAliasLabelsSurviveReload(t *testing.T) {
 	wantMetrics(t, ts.URL,
 		`gollm_client_requests_total{alias="a",outcome="success"} 1`,
 		`gollm_client_requests_total{alias="b",outcome="success"} 1`)
+}
+
+// wantTypes checks that obj has every field of want, with the JSON type named.
+func wantTypes(t *testing.T, where string, obj any, want map[string]string) {
+	t.Helper()
+	m, ok := obj.(map[string]any)
+	if !ok {
+		t.Errorf("%s is %T, want an object", where, obj)
+		return
+	}
+	for name, typ := range want {
+		var got string
+		switch m[name].(type) {
+		case string:
+			got = "string"
+		case float64:
+			got = "number"
+		case bool:
+			got = "bool"
+		case []any:
+			got = "array"
+		}
+		if got != typ {
+			t.Errorf("%s.%s = %#v, want %s", where, name, m[name], typ)
+		}
+	}
+}
+
+// The fields and types /stats had before request tracking.
+func TestStatsKeepsOldFields(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), `"limited"`) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer up.Close()
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	// The first target answers 429, so that the fields left out when empty
+	// (alias, error, last_cooldown_until, rate_limits) are all there.
+	_, ts, _ := setup(t, fmt.Sprintf(`
+providers:
+  p: {base_url: %s, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  fast: {failover: true, targets: [{provider: p, model: limited}, {provider: p, model: real}]}
+`, up.URL))
+	if res, body := chat(t, ts.URL, "", `{"model":"fast"}`); res.StatusCode != 200 {
+		t.Fatalf("chat: %d %s", res.StatusCode, body)
+	}
+	readStats(t, ts.URL, 1)
+
+	_, body := get(t, ts.URL+"/stats", "")
+	var st map[string]any
+	if err := json.Unmarshal([]byte(body), &st); err != nil {
+		t.Fatal(err)
+	}
+	wantTypes(t, "stats", st, map[string]string{
+		"uptime_seconds": "number", "providers": "array",
+		"targets": "array", "recent": "array", "rate_limits": "array",
+	})
+	// first returns the first element of an array that must not be empty.
+	first := func(name string) any {
+		list, _ := st[name].([]any)
+		if len(list) == 0 {
+			t.Fatalf("%s is empty: %s", name, body)
+		}
+		return list[0]
+	}
+	wantTypes(t, "providers[0]", first("providers"), map[string]string{"name": "string", "key_set": "bool"})
+	// targets are sorted by model: limited comes first.
+	wantTypes(t, "targets[0]", first("targets"), map[string]string{
+		"provider": "string", "model": "string", "requests": "number", "errors": "number",
+		"rate_limited": "number", "prompt_tokens": "number", "completion_tokens": "number",
+		"latency_avg_ms": "number", "latency_p95_ms": "number", "last_cooldown_until": "string",
+	})
+	attempt := map[string]string{
+		"time": "string", "alias": "string", "provider": "string", "model": "string",
+		"stream": "bool", "status": "number", "latency_ms": "number",
+		"prompt_tokens": "number", "completion_tokens": "number",
+	}
+	wantTypes(t, "recent[0]", first("recent"), attempt)
+	attempt["error"] = "string"
+	wantTypes(t, "rate_limits[0]", first("rate_limits"), attempt)
+}
+
+// Readers of /stats and /metrics must not race with the requests they count.
+func TestStatsUnderLoad(t *testing.T) {
+	const writers, each, readers = 50, 20, 5
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "fast", ""))
+	// Keep the connections, or the loops would run out of local ports.
+	transport := &http.Transport{MaxIdleConnsPerHost: writers + readers}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+
+	// drain reads a whole response; t.Fatal is not allowed off the test goroutine.
+	drain := func(res *http.Response, err error) (int, []byte) {
+		if err != nil {
+			t.Error(err)
+			return 0, nil
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		return res.StatusCode, body
+	}
+
+	done := make(chan struct{})
+	var reading, writing sync.WaitGroup
+	for range readers {
+		reading.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if code, body := drain(client.Get(ts.URL + "/stats")); code != 200 || !json.Valid(body) {
+					t.Errorf("stats: %d %s", code, body)
+					return
+				}
+				if code, body := drain(client.Get(ts.URL + "/metrics")); code != 200 {
+					t.Errorf("metrics: %d %s", code, body)
+					return
+				}
+			}
+		})
+	}
+	// An alias, a passthrough name and a local rejection.
+	models := []struct {
+		name   string
+		status int
+	}{{"fast", 200}, {"p/real", 200}, {"nope", 404}}
+	for i := range writers {
+		writing.Go(func() {
+			for j := range each {
+				m := models[(i+j)%len(models)]
+				code, _ := drain(client.Post(ts.URL+"/v1/chat/completions", "application/json",
+					strings.NewReader(`{"model":"`+m.name+`"}`)))
+				if code != m.status {
+					t.Errorf("%s: status %d, want %d", m.name, code, m.status)
+					return
+				}
+			}
+		})
+	}
+	writing.Wait()
+	close(done)
+	reading.Wait()
+
+	// The registry keeps the last 100 requests.
+	st := readStats(t, ts.URL, 100)
+	var total int64
+	for _, n := range st.Service.Outcomes {
+		total += n
+	}
+	if st.Service.Inflight != 0 || total != writers*each {
+		t.Errorf("inflight = %d, outcomes = %v (sum %d)", st.Service.Inflight, st.Service.Outcomes, total)
+	}
 }
