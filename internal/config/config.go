@@ -176,6 +176,12 @@ var forbiddenHeaders = []string{
 	"Upgrade", "Te", "Trailer", "Keep-Alive", "Proxy-Authorization", "Proxy-Connection",
 	// A compressed response would be relayed without its Content-Encoding.
 	"Accept-Encoding",
+	// The same key on independent requests gets an earlier completion back, or
+	// later ones refused.
+	"Idempotency-Key", "X-Idempotency-Key",
+	// A provider echoing it would copy the value into /stats, the access log
+	// and X-Upstream-Request-ID.
+	"X-Request-ID",
 }
 
 // validateHeaders checks the static headers of a provider. Its errors name a
