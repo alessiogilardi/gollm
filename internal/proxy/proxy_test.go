@@ -2124,6 +2124,9 @@ func TestPassthroughDisabled(t *testing.T) {
 	if want := strings.Replace(missing, "nope/real", "p0/real", 1); body != want {
 		t.Errorf("body = %s, want %s", body, want)
 	}
+	if strings.Contains(body, "provider/model") {
+		t.Errorf("body suggests direct names, which are disabled: %s", body)
+	}
 	if !strings.Contains(body, `"code":"model_not_found"`) {
 		t.Errorf("body = %s", body)
 	}

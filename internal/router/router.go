@@ -105,6 +105,9 @@ func (r *Router) Plan(c *config.Config, model string, needs Needs) (Plan, error)
 			return Plan{Targets: []config.Target{{Provider: provider, Model: real}}}, nil
 		}
 	}
+	if !c.Server.PassthroughEnabled() {
+		return Plan{}, fmt.Errorf("unknown model %q: use an alias", model)
+	}
 	return Plan{}, fmt.Errorf("unknown model %q: use an alias or provider/model", model)
 }
 
