@@ -56,6 +56,13 @@ func TestClassify(t *testing.T) {
 		{"cut elsewhere", "sse", event, 200, true, incomplete},
 		{"half but ended cleanly", "sse", event + event, 200, false, incomplete},
 		{"error status", "sse", event + event, 502, true, incomplete},
+		{"truncated event", "sse", "data: {\n\n" + event + event + event + done, 200, false, incomplete},
+		{"truncated event, cut", "sse", "data: {\n\n" + event, 200, true, incomplete},
+		{"event over two lines", "sse", "data: {\n}\n\n" + event + event + event + done, 200, false, incomplete},
+		{"comment line", "sse", ": x\n\n" + event + event + event + event + done, 200, false, incomplete},
+		{"other line", "sse", event + event + event + event + "event: x\n\n" + done, 200, false, incomplete},
+		{"missing blank line", "sse", event + event + event + "data: {\"choices\":[]}\n" + done, 200, false, incomplete},
+		{"done in the middle", "sse", event + event + done + event + event + done, 200, false, incomplete},
 		{"complete json", "json", `{"choices":[{}]}`, 200, false, complete},
 		{"json without choices", "json", `{}`, 200, false, incomplete},
 	}

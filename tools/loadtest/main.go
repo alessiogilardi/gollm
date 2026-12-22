@@ -601,12 +601,7 @@ func classify(mode string, status int, body []byte, cut bool, chunks int) outcom
 		return incomplete
 	}
 	events, done := strings.CutSuffix(string(body), "data: [DONE]\n\n")
-	n := 0
-	for line := range strings.Lines(events) {
-		if strings.HasPrefix(line, "data: {") {
-			n++
-		}
-	}
+	n := countEvents(events)
 	switch {
 	case !cut && done && n == chunks:
 		return complete
@@ -614,6 +609,22 @@ func classify(mode string, status int, body []byte, cut bool, chunks int) outcom
 		return interrupted
 	}
 	return incomplete
+}
+
+// countEvents returns how many events make up events, or -1 if it is not
+// exactly a sequence of "data: <JSON object>\n\n" events, each on one line.
+func countEvents(events string) int {
+	n := 0
+	for events != "" {
+		line, rest, ok := strings.Cut(events, "\n\n")
+		payload, data := strings.CutPrefix(line, "data: ")
+		if !ok || !data || !strings.HasPrefix(payload, "{") || strings.ContainsAny(payload, "\r\n") ||
+			!json.Valid([]byte(payload)) {
+			return -1
+		}
+		events, n = rest, n+1
+	}
+	return n
 }
 
 // percentile returns the nearest rank percentile p (0 to 1) of sorted, as

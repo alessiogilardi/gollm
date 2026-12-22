@@ -163,17 +163,27 @@ func run() bool {
 	return int(complete.Load()) == *streams
 }
 
-// completeStream reports whether out holds exactly chunks events followed by
-// the [DONE] event.
+// completeStream reports whether out is exactly chunks events followed by the
+// [DONE] event.
 func completeStream(out string, chunks int) bool {
 	events, found := strings.CutSuffix(out, "data: [DONE]\n\n")
+	return found && countEvents(events) == chunks
+}
+
+// countEvents returns how many events make up events, or -1 if it is not
+// exactly a sequence of "data: <JSON object>\n\n" events, each on one line.
+func countEvents(events string) int {
 	n := 0
-	for line := range strings.Lines(events) {
-		if strings.HasPrefix(line, "data: {") {
-			n++
+	for events != "" {
+		line, rest, ok := strings.Cut(events, "\n\n")
+		payload, data := strings.CutPrefix(line, "data: ")
+		if !ok || !data || !strings.HasPrefix(payload, "{") || strings.ContainsAny(payload, "\r\n") ||
+			!json.Valid([]byte(payload)) {
+			return -1
 		}
+		events, n = rest, n+1
 	}
-	return found && n == chunks
+	return n
 }
 
 // completeJSON reports whether out is a JSON object with choices.
