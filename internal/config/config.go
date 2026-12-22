@@ -36,6 +36,8 @@ type Server struct {
 	// APIKeyEnv names the variable holding the gateway key. Empty: no auth.
 	APIKeyEnv    string `yaml:"api_key_env"`
 	MaxBodyBytes int64  `yaml:"max_body_bytes"`
+	// MaxConcurrent caps the chat requests admitted at once. 0: no limit.
+	MaxConcurrent int `yaml:"max_concurrent"`
 }
 
 // Timeouts bound each phase of the wait for a provider, never the whole
@@ -112,6 +114,9 @@ func Parse(data []byte) (*Config, error) {
 func (c *Config) validate() error {
 	if c.Server.MaxBodyBytes <= 0 {
 		return errors.New("server.max_body_bytes must be positive")
+	}
+	if c.Server.MaxConcurrent < 0 {
+		return errors.New("server.max_concurrent cannot be negative")
 	}
 	if c.Timeouts.Header <= 0 || c.Timeouts.StreamHeader <= 0 || c.Timeouts.FirstData <= 0 {
 		return errors.New("every timeout must be positive")

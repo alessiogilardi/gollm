@@ -111,6 +111,7 @@ type Registry struct {
 	requests   ring[Request]
 	evicted    int64
 	inflight   int64
+	admitted   int64 // counted by the server, only published here
 	failovers  int64
 	outcomes   map[Outcome]int64
 	coverage   map[string]Coverage
@@ -203,11 +204,19 @@ func (r *Registry) targetList() []Target {
 	return out
 }
 
+// SetAdmitted publishes how many chat requests are admitted right now.
+func (r *Registry) SetAdmitted(n int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.admitted = n
+}
+
 // exposition is the data behind one Prometheus scrape.
 type exposition struct {
 	targets  []Target
 	aliases  map[string]aliasCounters
 	inflight int64
+	admitted int64
 	coverage map[string]Coverage
 }
 
@@ -219,6 +228,7 @@ func (r *Registry) exposition() exposition {
 		targets:  r.targetList(),
 		aliases:  make(map[string]aliasCounters, len(r.aliases)),
 		inflight: r.inflight,
+		admitted: r.admitted,
 		coverage: maps.Clone(r.coverage),
 	}
 	for name, c := range r.aliases {
@@ -305,6 +315,8 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	}
 	header("gollm_inflight_requests", "gauge", "Client requests in progress.")
 	fmt.Fprintf(w, "gollm_inflight_requests %d\n", e.inflight)
+	header("gollm_admitted_requests", "gauge", "Chat requests admitted and in progress.")
+	fmt.Fprintf(w, "gollm_admitted_requests %d\n", e.admitted)
 
 	if e.coverage["json"].Total+e.coverage["sse"].Total == 0 {
 		return

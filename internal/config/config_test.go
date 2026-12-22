@@ -43,6 +43,9 @@ func TestParseAppliesDefaults(t *testing.T) {
 	if c.Server.MaxBodyBytes != 10<<20 {
 		t.Errorf("max body = %d", c.Server.MaxBodyBytes)
 	}
+	if c.Server.MaxConcurrent != 0 {
+		t.Errorf("max concurrent = %d, want no limit", c.Server.MaxConcurrent)
+	}
 }
 
 func TestParseOverridesDefaults(t *testing.T) {
@@ -66,17 +69,18 @@ cooldown: {error: 0s}
 
 func TestParseRejectsInvalidConfig(t *testing.T) {
 	cases := map[string]struct{ yaml, want string }{
-		"unknown field":      {minimal + "stategy: x\n", "stategy"},
-		"unknown provider":   {strings.Replace(minimal, "provider: groq", "provider: nope", 1), "nope"},
-		"bad strategy":       {strings.Replace(minimal, "    targets:", "    strategy: random\n    targets:", 1), "random"},
-		"slash in alias":     {strings.Replace(minimal, "  fast:", "  a/b:", 1), "a/b"},
-		"no targets":         {"aliases:\n  x: {targets: []}\n", "target"},
-		"bad url":            {strings.Replace(minimal, "https://api.groq.com/openai/v1/", "api.groq.com", 1), "base_url"},
-		"credentials in url": {strings.Replace(minimal, "https://api.groq.com", "https://u:p@api.groq.com", 1), "base_url"},
-		"zero timeout":       {minimal + "timeouts: {stream_header: 0s}\n", "timeout"},
-		"zero first data":    {minimal + "timeouts: {first_data: 0s}\n", "timeout"},
-		"negative idle":      {minimal + "timeouts: {idle: -1s}\n", "idle"},
-		"empty file":         {"", "empty"},
+		"unknown field":           {minimal + "stategy: x\n", "stategy"},
+		"unknown provider":        {strings.Replace(minimal, "provider: groq", "provider: nope", 1), "nope"},
+		"bad strategy":            {strings.Replace(minimal, "    targets:", "    strategy: random\n    targets:", 1), "random"},
+		"slash in alias":          {strings.Replace(minimal, "  fast:", "  a/b:", 1), "a/b"},
+		"no targets":              {"aliases:\n  x: {targets: []}\n", "target"},
+		"bad url":                 {strings.Replace(minimal, "https://api.groq.com/openai/v1/", "api.groq.com", 1), "base_url"},
+		"credentials in url":      {strings.Replace(minimal, "https://api.groq.com", "https://u:p@api.groq.com", 1), "base_url"},
+		"zero timeout":            {minimal + "timeouts: {stream_header: 0s}\n", "timeout"},
+		"zero first data":         {minimal + "timeouts: {first_data: 0s}\n", "timeout"},
+		"negative max concurrent": {minimal + "server: {max_concurrent: -1}\n", "max_concurrent cannot be negative"},
+		"negative idle":           {minimal + "timeouts: {idle: -1s}\n", "idle"},
+		"empty file":              {"", "empty"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
