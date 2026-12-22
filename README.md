@@ -230,8 +230,8 @@ codice 1 se non tutte le risposte sono complete.
 
 `tools/loadtest` misura richieste/s, latenze e ritardo aggiunto dal gateway rispetto
 all'accesso diretto a un finto upstream: `go run ./tools/loadtest -bin dist/gollmd`. Le opzioni
-le elenca `go run ./tools/loadtest -h`. I valori di partenza sono
-in [`docs/misure/baseline.md`](docs/misure/baseline.md).
+le elenca `go run ./tools/loadtest -h`; il significato dei risultati è nel commento in testa a
+`tools/loadtest/main.go`. I valori di partenza sono in [`docs/misure/baseline.md`](docs/misure/baseline.md).
 
 ## Sviluppo
 
