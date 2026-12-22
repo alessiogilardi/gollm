@@ -105,7 +105,8 @@ aliases:
 |---|---|---|
 | `server.api_key_env` | nessuno | Variabile con la chiave richiesta su `/v1/*`. Se è indicata ma vuota, il gateway non parte. |
 | `server.max_body_bytes` | 10 MiB | Oltre questa soglia risponde 413. |
-| `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. |
+| `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. Questo rifiuto, come il 401 della chiave errata, arriva anche a un client che sta ancora inviando il corpo: chiude la connessione. |
+| `server.body_timeout` | `30s` | Tempo massimo per ricevere il corpo della richiesta, da quando è ammessa. Allo scadere risponde 408 `body_timeout` e libera il posto. Deve essere positivo. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
 | `timeouts.first_data` | `30s` | Attesa dopo gli header fino al primo dato: in una risposta SSE (`text/event-stream`) il primo evento `data:`, altrimenti il primo byte del corpo, anche nelle risposte non in streaming. Deve essere positivo. |
@@ -115,7 +116,8 @@ aliases:
 | `providers.*.include_usage` | `false` | Aggiunge `stream_options.include_usage` alle richieste in streaming. |
 
 I campi sconosciuti sono un errore, così un refuso non passa inosservato. I nomi di alias e
-provider non possono contenere `/`.
+provider non possono contenere `/`. Un nome di modello che non è un alias configurato (passthrough
+o sconosciuto) oltre 256 byte riceve 400 `model_too_long`.
 
 > **Attenzione, cambio di comportamento:** `first_data` è attivo di default a 30s. Un provider che
 > invia subito gli header e il primo token dopo più di 30 secondi prima funzionava, ora il
@@ -400,7 +402,7 @@ Ogni richiesta finita ha un solo esito:
 | Esito | Quando |
 |---|---|
 | `success` | risposta completata |
-| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto, limite di concorrenza raggiunto (`gateway_busy`) |
+| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto o troppo lungo (`model_too_long`), corpo non arrivato in tempo (`body_timeout`), limite di concorrenza raggiunto (`gateway_busy`) |
 | `upstream_error` | tutte le destinazioni fallite, oppure uno stato che non fa scattare il failover (per esempio 400) inoltrato dal provider |
 | `timeout` | tutte le destinazioni fallite per timeout |
 | `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx o 3xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |
