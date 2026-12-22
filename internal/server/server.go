@@ -88,10 +88,11 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *config.Conf
 			key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 			// Constant time, so the key cannot be guessed by timing.
 			if !ok || subtle.ConstantTimeCompare([]byte(key), []byte(os.Getenv(env))) != 1 {
+				const code = "invalid_api_key"
 				if rec := metrics.RequestFrom(r.Context()); rec != nil {
-					rec.Outcome, rec.Status = metrics.OutcomeRejected, http.StatusUnauthorized
+					rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, http.StatusUnauthorized, code
 				}
-				proxy.WriteError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid gateway key")
+				proxy.WriteError(w, http.StatusUnauthorized, "authentication_error", code, "invalid gateway key")
 				return
 			}
 		}

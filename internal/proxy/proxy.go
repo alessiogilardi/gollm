@@ -178,9 +178,22 @@ func parseRequest(w http.ResponseWriter, r *http.Request, limit int64) (request,
 	return req, true
 }
 
+// baseWriter unwraps w down to the server's own writer. MaxBytesReader looks
+// for that writer's unexported method, without unwrapping, to close the
+// connection after an oversized body instead of draining it.
+func baseWriter(w http.ResponseWriter) http.ResponseWriter {
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return w
+		}
+		w = u.Unwrap()
+	}
+}
+
 func decodeRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, *rejection) {
 	var req request
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	body, err := io.ReadAll(http.MaxBytesReader(baseWriter(w), r.Body, limit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {

@@ -110,8 +110,10 @@ func TestBodyLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 413 {
-		t.Errorf("status = %d", res.StatusCode)
+	// res.Close: net/http closes the connection after an oversized body
+	// instead of draining it, even behind the tracking writer.
+	if res.StatusCode != 413 || !res.Close {
+		t.Errorf("status = %d, close = %v", res.StatusCode, res.Close)
 	}
 }
 
@@ -187,6 +189,7 @@ type statsView struct {
 		ID          string            `json:"id"`
 		Outcome     string            `json:"outcome"`
 		Status      int               `json:"status"`
+		Reason      string            `json:"reason"`
 		FirstByteMS *int64            `json:"first_byte_ms"`
 		Attempts    []json.RawMessage `json:"attempts"`
 	} `json:"requests"`
@@ -290,7 +293,8 @@ func TestAuthRejectionTracked(t *testing.T) {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
 	st := readStats(t, ts.URL, 1)
-	if st.Service.Outcomes["rejected"] != 1 || st.Requests[0].Status != 401 || len(st.Requests[0].Attempts) != 0 {
+	if r := st.Requests[0]; st.Service.Outcomes["rejected"] != 1 || r.Status != 401 ||
+		r.Reason != "invalid_api_key" || len(r.Attempts) != 0 {
 		t.Errorf("stats = %+v", st)
 	}
 }
