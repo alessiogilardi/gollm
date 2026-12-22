@@ -33,6 +33,12 @@ type Attempt struct {
 	LatencyMS        int64         `json:"latency_ms"`
 	PromptTokens     int64         `json:"prompt_tokens"`
 	CompletionTokens int64         `json:"completion_tokens"`
+	Seq              int           `json:"seq"` // from 1 within a request
+	UpstreamID       string        `json:"upstream_id,omitempty"`
+	Class            string        `json:"class,omitempty"` // stable error class
+	PromptKnown      bool          `json:"prompt_known"`
+	CompletionKnown  bool          `json:"completion_known"`
+	UsageState       string        `json:"usage"` // "reported", "partial" or "missing"
 }
 
 // Target is the aggregate of one provider and model.
@@ -54,6 +60,10 @@ type Snapshot struct {
 	Targets    []Target  `json:"targets"`
 	Recent     []Attempt `json:"recent"`
 	RateLimits []Attempt `json:"rate_limits"`
+
+	Service         Service   `json:"service"`
+	Requests        []Request `json:"requests"`
+	EvictedRequests int64     `json:"evicted_requests"`
 }
 
 type key struct{ provider, model string }
@@ -92,11 +102,25 @@ type Registry struct {
 	targets    map[key]*counters
 	recent     ring[Attempt]
 	rateLimits ring[Attempt]
+
+	// Logical requests.
+	requests   ring[Request]
+	evicted    int64
+	inflight   int64
+	failovers  int64
+	outcomes   map[Outcome]int64
+	coverage   map[string]Coverage
+	durations  ring[time.Duration]
+	firstBytes ring[time.Duration]
 }
 
 // New returns an empty Registry.
 func New() *Registry {
-	return &Registry{targets: map[key]*counters{}}
+	return &Registry{
+		targets:  map[key]*counters{},
+		outcomes: map[Outcome]int64{},
+		coverage: map[string]Coverage{"json": {}, "sse": {}},
+	}
 }
 
 // target must be called with the lock held.
@@ -132,6 +156,7 @@ func (r *Registry) Record(a Attempt) {
 	c.CompletionTokens += a.CompletionTokens
 	c.latencies.add(a.Latency, windowSize)
 	r.recent.add(a, recentSize)
+	r.cover(a)
 }
 
 // Cooldown remembers the last cooldown of a target.
@@ -150,6 +175,10 @@ func (r *Registry) Snapshot() Snapshot {
 		Targets:    make([]Target, 0, len(r.targets)),
 		Recent:     r.recent.newestFirst(),
 		RateLimits: r.rateLimits.newestFirst(),
+
+		Service:         r.service(),
+		Requests:        r.recentRequests(),
+		EvictedRequests: r.evicted,
 	}
 	for _, c := range r.targets {
 		t := c.Target
