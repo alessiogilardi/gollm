@@ -83,6 +83,13 @@ func start(t *testing.T, extra string, failover bool, ups ...*upstream) *gateway
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serve(t, func() *config.Config { return cfg })
+}
+
+// serve runs a gateway that takes the current configuration at each request,
+// as the server does.
+func serve(t *testing.T, current func() *config.Config) *gateway {
+	t.Helper()
 	g := &gateway{reg: metrics.New(), rt: router.New()}
 	p := New(g.rt, g.reg)
 	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -90,7 +97,7 @@ func start(t *testing.T, extra string, failover bool, ups ...*upstream) *gateway
 		// http.ErrAbortHandler panic of an interrupted stream.
 		rec := g.reg.Begin(time.Now())
 		defer func() { g.reg.Finish(rec, time.Now()) }()
-		p.Chat(w, r.WithContext(metrics.WithRequest(r.Context(), rec)), cfg)
+		p.Chat(w, r.WithContext(metrics.WithRequest(r.Context(), rec)), current())
 	}))
 	t.Cleanup(g.Close)
 	return g
@@ -1796,4 +1803,128 @@ func TestBodyDeadlineClearedAfterRead(t *testing.T) {
 	if rec := g.request(t); rec.Outcome != metrics.OutcomeSuccess {
 		t.Errorf("request = %+v", rec)
 	}
+}
+
+// perProvider is a configuration with alias "x" failing over the given
+// upstreams in order, each with its own "timeouts" mapping.
+func perProvider(t *testing.T, extra string, ups []*upstream, timeouts ...string) *config.Config {
+	t.Helper()
+	var providers, targets strings.Builder
+	for i, u := range ups {
+		fmt.Fprintf(&providers, "  p%d: {base_url: %s/v1, timeouts: %s}\n", i, u.URL, timeouts[i])
+		fmt.Fprintf(&targets, "      - {provider: p%d, model: real%d}\n", i, i)
+	}
+	y := fmt.Sprintf("providers:\n%saliases:\n  x:\n    failover: true\n    targets:\n%s%s",
+		providers.String(), targets.String(), extra)
+	cfg, err := config.Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// mute never answers.
+func mute(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+
+func near(t *testing.T, what string, got, want time.Duration) {
+	t.Helper()
+	if d := got - want; d < -40*time.Millisecond || d > 40*time.Millisecond {
+		t.Errorf("%s took %v, want about %v", what, got, want)
+	}
+}
+
+func TestPerProviderHeaderTimeout(t *testing.T) {
+	ups := []*upstream{fake(t, mute), fake(t, mute)}
+	cfg := perProvider(t, "timeouts: {header: 120s}\n", ups, "{header: 50ms}", "{header: 150ms}")
+	g := serve(t, func() *config.Config { return cfg })
+	start := time.Now()
+	res, body := g.post(t, req)
+	if d := time.Since(start); res.StatusCode != 504 || d < 180*time.Millisecond || d > 600*time.Millisecond {
+		t.Fatalf("%d after %v: %s", res.StatusCode, d, body)
+	}
+	rec := g.request(t)
+	if len(rec.Attempts) != 2 {
+		t.Fatalf("attempts = %+v", rec.Attempts)
+	}
+	near(t, "first attempt", rec.Attempts[0].Latency, 50*time.Millisecond)
+	near(t, "second attempt", rec.Attempts[1].Latency, 150*time.Millisecond)
+}
+
+// A request keeps the timeouts of the configuration it started with.
+func TestPerProviderTimeoutReload(t *testing.T) {
+	arrived := make(chan struct{}, 2)
+	u := []*upstream{fake(t, func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		mute(w, r)
+	})}
+	const noCooldown = "cooldown: {error: 0s}\n"
+	first := perProvider(t, noCooldown, u, "{header: 50ms}")
+	second := perProvider(t, noCooldown, u, "{header: 300ms}")
+	var current atomic.Pointer[config.Config]
+	current.Store(first)
+	g := serve(t, current.Load)
+	go func() {
+		<-arrived
+		current.Store(second)
+	}()
+	for _, want := range []time.Duration{50 * time.Millisecond, 300 * time.Millisecond} {
+		start := time.Now()
+		if res, body := g.post(t, req); res.StatusCode != 504 {
+			t.Fatalf("%d %s", res.StatusCode, body)
+		}
+		near(t, "request", time.Since(start), want)
+		current.Store(second)
+	}
+}
+
+// The other three timeouts follow the provider too.
+func TestPerProviderPhaseTimeouts(t *testing.T) {
+	headersThenSilence := sse(func(_ io.Writer, _ func(), r *http.Request) { <-r.Context().Done() })
+	for name, tc := range map[string]struct {
+		upstream http.HandlerFunc
+		timeouts string
+		reason   string
+	}{
+		"stream_header": {mute, "{stream_header: 50ms}", "timeout waiting for response headers"},
+		"first_data":    {headersThenSilence, "{first_data: 50ms}", "timeout waiting for the first data"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ups := []*upstream{fake(t, tc.upstream)}
+			cfg := perProvider(t, "", ups, tc.timeouts)
+			g := serve(t, func() *config.Config { return cfg })
+			client := &http.Client{Timeout: 3 * time.Second}
+			res, err := client.Post(g.URL, "application/json", strings.NewReader(streamReq))
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != 504 {
+				t.Fatalf("status = %d", res.StatusCode)
+			}
+			if got := g.request(t).Attempts[0].Error; got != tc.reason {
+				t.Errorf("error = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+	t.Run("idle", func(t *testing.T) {
+		ups := []*upstream{fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+			io.WriteString(w, "data: a\n\n")
+			flush()
+			<-r.Context().Done()
+		}))}
+		cfg := perProvider(t, "", ups, "{idle: 50ms}")
+		g := serve(t, func() *config.Config { return cfg })
+		client := &http.Client{Timeout: 3 * time.Second}
+		res, err := client.Post(g.URL, "application/json", strings.NewReader(streamReq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if _, err := io.ReadAll(res.Body); err == nil {
+			t.Error("the client must see that the stream was truncated")
+		}
+		if got := g.request(t).Attempts[0].Error; got != "idle timeout" {
+			t.Errorf("error = %q, want %q", got, "idle timeout")
+		}
+	})
 }

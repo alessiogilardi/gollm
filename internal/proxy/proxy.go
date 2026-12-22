@@ -390,9 +390,10 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 
 	// This timer covers only the wait for the headers: it is stopped as soon as
 	// they arrive. The wait for the first data has its own, below.
-	timeout := cfg.Timeouts.Header
+	timeouts := cfg.TimeoutsFor(target.Provider)
+	timeout := timeouts.Header
 	if req.stream {
-		timeout = cfg.Timeouts.StreamHeader
+		timeout = timeouts.StreamHeader
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	timer := time.AfterFunc(timeout, func() { cancel(errHeaderTimeout) })
@@ -451,7 +452,7 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	// an error status goes back to the client from its first byte.
 	ok := res.StatusCode/100 == 2
 	events := ok && isSSE(res.Header)
-	timer = time.AfterFunc(cfg.Timeouts.FirstData, func() { cancel(errFirstDataTimeout) })
+	timer = time.AfterFunc(timeouts.FirstData, func() { cancel(errFirstDataTimeout) })
 	buf := make([]byte, bufferSize)
 	n, found, limit := 0, false, false
 	var scan sseScan
@@ -633,7 +634,7 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	left := false // a write to the client failed
 	// The idle timer runs only during the reads: the time spent writing to a
 	// slow client must not look like silence of the provider.
-	idle := cfg.Timeouts.Idle
+	idle := cfg.TimeoutsFor(target.Provider).Idle
 	var timer *time.Timer
 	if idle > 0 {
 		timer = time.AfterFunc(idle, func() { res.cancel(errIdleTimeout) })
