@@ -1,4 +1,4 @@
-# Baseline della fase 1
+# Baseline delle misure
 
 Misure del 2026-12-22 prima (`7a5958c`, commit di partenza della fase) e dopo (`9143fdc`) le
 modifiche di stabilità, con gli strumenti di `9143fdc` per entrambe le revisioni. Servono da
@@ -92,6 +92,12 @@ il ritardo aggiunto, p95 delle differenze a coppie con l'accesso diretto (`added
 | `9143fdc` | `BenchmarkBuildBody/200KiB` | — | — | 214117 (214103–214170) | — | — | — | — | 72123 (71284–74475) ns/op; 15 allocs/op |
 | `9143fdc` | `BenchmarkTailUsage` | — | — | 153458 (153458–153458) | — | — | — | — | 13318 (13245–13431) ns/op; 22 allocs/op |
 | `9143fdc` | `BenchmarkRecordParallel` | — | — | 0 (0–0) | — | — | — | — | 166 (165–168) ns/op; 0 allocs/op |
+| `fa924b0` (fase 2) | memtest: SSE, 50 stream, 4 KiB | 250 / 250 | picco 26,7 (25,9–27,0) | — | — | — | — | — | a riposo 12,4, dopo 26,7 |
+| `fa924b0` (fase 2) | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 58,3 (56,8–59,7) | — | — | — | — | — | a riposo 12,4, dopo 58,5 |
+| `174f306` | memtest: SSE, 50 stream, 200 KiB, confronto alternato | 500 / 500 | picco 57,7 (53,4–60,7) | — | — | — | — | — | 10 esecuzioni, alternate a `fa924b0` |
+| `fa924b0` (fase 2) | memtest: SSE, 50 stream, 200 KiB, confronto alternato | 500 / 500 | picco 57,1 (53,6–59,2) | — | — | — | — | — | 10 esecuzioni, alternate a `174f306` |
+| `fa924b0` (fase 2) | loadtest: ok SSE, 10 client, `-poll-stats 1s` | 31200 / 31200 | fine 22,9 (22,4–23,9) | — | 1,6 (1,5–1,7) | 23,0 (22,9–23,3) | 222 (222–225) | 1,13 (0,98–1,23) / 0,91 (0,31–1,01) | RSS all'inizio 12,4; CPU 6,0 s; 3 esecuzioni |
+| `fa924b0` (fase 2) | loadtest: ok SSE, 10 client, `--access-log` | 31200 / 31200 | fine 23,2 (23,0–23,4) | — | 1,5 (1,3–1,6) | 23,1 (22,6–23,2) | 221 (221–223) | 1,10 (0,86–1,11) / 0,53 (0,45–0,84) | RSS all'inizio 12,4; CPU 5,9 s; stderr su file; 3 esecuzioni |
 | Raspberry Pi 3 (da compilare a mano) | | | | | | | | | |
 
 ## Pause del GC
@@ -125,6 +131,27 @@ La pausa è la somma delle due fasi stop-the-world di ogni ciclo (tempo di orolo
 - Nella prova di 30 minuti la RSS a fine riposo sale da 23,4 a 24,9 MB, sempre più lentamente
   (le ultime tre letture sono uguali), e non scende durante i 30 s di riposo. La prova è stata
   fatta solo su `9143fdc`.
+
+## Fase 2
+
+Misure del 2026-12-22 su `fa924b0` (tracciamento delle richieste), stessa macchina e stessi
+parametri di «Come si ripete». Le righe di `memtest` sono mediane di 5 esecuzioni, quelle di
+`loadtest` di 3. `memtest` e `loadtest` sono quelli di `fa924b0`, che dopo `9143fdc` controllano
+in modo più severo che le risposte siano complete. Con `--access-log` si aggiunge
+`-gateway-args --access-log -stderr`, con lo stderr del gateway rediretto su un file: 5200 righe
+`msg=request` per esecuzione, una per richiesta passata dal gateway.
+
+- Nessuna risposta incompleta.
+- Richieste/s: 222 con `-poll-stats 1s` contro 215 di `9143fdc` (+3%), 221 con `--access-log`
+  contro 214 della riga senza poll (+3%). Il budget era entro il 5%: non si vede alcun costo, e
+  lo scarto in più è variazione fra sessioni di misura. Il file su disco locale non dice quanto
+  costerebbe un lettore di stderr lento.
+- Picco con 4 KiB: 26,7 MB contro 26,6 (+0,1), entro i +2 MiB.
+- Picco con 200 KiB: 58,3 MB contro 54,2 della riga di fase 1, **oltre il budget di +2 MiB**
+  (+4,1). Nel confronto alternato, fatto subito dopo, la base della fase 2 (`174f306`, il codice
+  della fase 1) arriva a 57,7 MB e `fa924b0` a 57,1: lo scarto dalla riga vecchia non dipende dal
+  codice della fase 2. Resta sopra i 50 MB degli obiettivi (lavoro della fase 3).
+- Il binario passa a 7,45 MiB (7812290 byte), entro gli 8.
 
 ## Limiti di queste misure
 
