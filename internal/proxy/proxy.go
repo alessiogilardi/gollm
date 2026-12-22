@@ -242,7 +242,8 @@ func upstreamID(h http.Header) string {
 	for end > 0 && !utf8.RuneStart(id[end]) {
 		end--
 	}
-	return id[:end]
+	// A copy: a slice would keep the whole header alive in the metrics.
+	return strings.Clone(id[:end])
 }
 
 // failure is an attempt after which the next target can be tried.

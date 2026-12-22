@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/alessiogilardi/gollm/internal/config"
 	"github.com/alessiogilardi/gollm/internal/metrics"
@@ -1488,5 +1489,17 @@ func TestUpstreamIDIsCapped(t *testing.T) {
 		if id := a.UpstreamID; len(id) > 128 || len(id) < 120 || !utf8.ValidString(id) || !strings.HasPrefix(long, id) {
 			t.Errorf("attempt %d: ID of %d bytes, valid UTF-8 %v", a.Seq, len(id), utf8.ValidString(id))
 		}
+	}
+}
+
+// A cut ID is a copy: a slice would keep the whole header alive.
+func TestUpstreamIDDoesNotKeepHeader(t *testing.T) {
+	long := strings.Repeat("a", 1<<20)
+	id := upstreamID(http.Header{"X-Request-Id": {long}})
+	if len(id) != maxUpstreamID {
+		t.Fatalf("len = %d", len(id))
+	}
+	if unsafe.StringData(id) == unsafe.StringData(long) {
+		t.Error("the capped ID shares memory with the header")
 	}
 }
