@@ -317,6 +317,33 @@ func TestIncompatibleRoundRobin(t *testing.T) {
 	}
 }
 
+func TestIncompatibleRoundRobinTakesTurns(t *testing.T) {
+	c, err := config.Parse([]byte(`
+providers:
+  a: {base_url: http://a.test}
+  b: {base_url: http://b.test}
+  c: {base_url: http://c.test}
+aliases:
+  x:
+    strategy: round-robin
+    targets:
+      - {provider: a, model: m1, unsupported: [images]}
+      - {provider: b, model: m2}
+      - {provider: c, model: m3}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := New()
+	var got []string
+	for range 4 {
+		got = append(got, planWith(t, r, c, Needs{Images: true}))
+	}
+	if want := []string{"b/m2", "c/m3", "b/m2", "c/m3"}; !slices.Equal(got, want) {
+		t.Errorf("plans = %v, want %v", got, want)
+	}
+}
+
 func TestPinnedIncompatible(t *testing.T) {
 	for _, refuse := range []bool{false, true} {
 		r := New()

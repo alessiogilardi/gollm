@@ -122,6 +122,20 @@ func (r *Router) order(alias string, a config.Alias, needs Needs) ([]config.Targ
 	if pinned {
 		targets = targets[:1]
 	}
+	// Filtered before the rotation, so that the compatible targets take
+	// turns evenly.
+	if needs != (Needs{}) {
+		compatible := make([]config.Target, 0, len(targets))
+		for _, t := range targets {
+			if needs.fits(t) {
+				compatible = append(compatible, t)
+			}
+		}
+		if len(compatible) == 0 {
+			return nil, ErrNoCompatibleTarget
+		}
+		targets = compatible
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -137,16 +151,10 @@ func (r *Router) order(alias string, a config.Alias, needs Needs) ([]config.Targ
 	available := make([]config.Target, 0, len(targets))
 	for i := range targets {
 		t := targets[(start+i)%len(targets)]
-		if !needs.fits(t) {
-			continue
-		}
 		all = append(all, t)
 		if !r.until[KeyOf(t)].until.After(now) {
 			available = append(available, t)
 		}
-	}
-	if len(all) == 0 {
-		return nil, ErrNoCompatibleTarget
 	}
 	if len(available) == 0 {
 		if refuse {

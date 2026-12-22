@@ -2151,6 +2151,11 @@ func TestCapabilities(t *testing.T) {
 		{`{"tools":null,"messages":null}`, false, false},
 		{`{"tools": [ ] ,"messages": [ {"content" : [ {"type" : "image_url"} ]} ]}`, true, false},
 		{`{"tools":[ {"type":"function"} ],"messages":"bad"}`, false, true},
+		// Keys match exactly, unlike encoding/json struct fields.
+		{`{"messages":[{"content":[{"type":"text","text":"hi","Type":"image_url"}]}]}`, false, false},
+		{`{"messages":[{"content":[{"Type":"text","type":"image_url"}]}]}`, true, false},
+		{`{"messages":[{"Content":[{"type":"image_url"}]}]}`, false, false},
+		{`{"messages":[{"content":[{"type":"image\u005furl"}]}]}`, true, false},
 		{`{"messages":[{"role":"user"},{"content":[{"type":"text"},{"type":"image_url"}]}],"tools":[{}]}`, true, true},
 	}
 	for _, tc := range cases {

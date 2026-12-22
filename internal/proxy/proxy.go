@@ -195,32 +195,46 @@ func detectNeeds(fields map[string]json.RawMessage) router.Needs {
 		rest := bytes.TrimLeft(t[1:], " \t\r\n")
 		needs.Tools = len(rest) > 0 && rest[0] != ']'
 	}
-	var messages []struct{ Content imageParts }
+	// Maps, not structs: encoding/json matches struct fields regardless of
+	// case, and an extra "Type" key must not stand for "type".
+	var messages []map[string]imageParts
 	if json.Unmarshal(fields["messages"], &messages) == nil {
 		for _, m := range messages {
-			needs.Images = needs.Images || bool(m.Content)
+			needs.Images = needs.Images || bool(m["content"])
 		}
 	}
 	return needs
 }
 
 // imageParts is true for a message content that is an array with a part of
-// type image_url. It decodes from the body in place: a text content is
-// skipped, not copied.
+// type image_url. Every value of a message decodes through it, from the body
+// in place: a text content is skipped, not copied.
 type imageParts bool
 
 func (p *imageParts) UnmarshalJSON(b []byte) error {
 	if len(b) == 0 || b[0] != '[' {
 		return nil
 	}
-	var parts []struct{ Type string }
+	var parts []map[string]partType
 	if json.Unmarshal(b, &parts) != nil {
 		return nil
 	}
 	for _, part := range parts {
-		if part.Type == "image_url" {
+		if part["type"] {
 			*p = true
 		}
+	}
+	return nil
+}
+
+// partType is true for the string "image_url". Every value of a content part
+// decodes through it: only short strings are decoded.
+type partType bool
+
+func (p *partType) UnmarshalJSON(b []byte) error {
+	var s string
+	if len(b) > 0 && b[0] == '"' && len(b) <= 64 && json.Unmarshal(b, &s) == nil {
+		*p = s == "image_url"
 	}
 	return nil
 }
