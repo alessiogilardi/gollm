@@ -43,12 +43,19 @@ func TestParseAppliesDefaults(t *testing.T) {
 	if c.Server.MaxBodyBytes != 10<<20 {
 		t.Errorf("max body = %d", c.Server.MaxBodyBytes)
 	}
+	if c.Server.MaxConcurrent != 0 {
+		t.Errorf("max concurrent = %d, want no limit", c.Server.MaxConcurrent)
+	}
+	if c.Server.BodyTimeout != 30*time.Second {
+		t.Errorf("body timeout = %v", c.Server.BodyTimeout)
+	}
 }
 
 func TestParseOverridesDefaults(t *testing.T) {
 	c, err := Parse([]byte(minimal + `
 timeouts: {stream_header: 5s, first_data: 5s, idle: 1m}
 cooldown: {error: 0s}
+server: {body_timeout: 5s}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -62,21 +69,73 @@ cooldown: {error: 0s}
 	if c.Cooldown.Error != 0 || c.Cooldown.RateLimit != time.Minute {
 		t.Errorf("cooldown = %+v", c.Cooldown)
 	}
+	if c.Server.BodyTimeout != 5*time.Second {
+		t.Errorf("body timeout = %v", c.Server.BodyTimeout)
+	}
+}
+
+// withTimeouts is minimal with the given timeouts for its provider.
+func withTimeouts(mapping string) string {
+	return strings.Replace(minimal, "    base_url:", "    timeouts: "+mapping+"\n    base_url:", 1)
+}
+
+func TestProviderTimeoutsInheritFieldByField(t *testing.T) {
+	c, err := Parse([]byte(withTimeouts("{header: 7s, first_data: 8s}") +
+		"timeouts: {stream_header: 5s, idle: 1m}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Timeouts{StreamHeader: 5 * time.Second, Header: 7 * time.Second,
+		FirstData: 8 * time.Second, Idle: time.Minute}
+	if got := c.TimeoutsFor("groq"); got != want {
+		t.Errorf("provider = %+v, want %+v", got, want)
+	}
+	if got := c.TimeoutsFor("unknown"); got != c.Timeouts {
+		t.Errorf("unknown provider = %+v, want the global %+v", got, c.Timeouts)
+	}
+}
+
+func TestProviderWithoutTimeoutsGetsTheGlobalOnes(t *testing.T) {
+	c, err := Parse([]byte(minimal + "timeouts: {header: 9s}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.TimeoutsFor("groq"); got != c.Timeouts || got.Header != 9*time.Second {
+		t.Errorf("provider = %+v", got)
+	}
+}
+
+func TestProviderTimeoutExplicitZero(t *testing.T) {
+	c, err := Parse([]byte(withTimeouts("{idle: 0s}") + "timeouts: {idle: 1m}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.TimeoutsFor("groq").Idle; got != 0 {
+		t.Errorf("idle = %v, want 0", got)
+	}
 }
 
 func TestParseRejectsInvalidConfig(t *testing.T) {
 	cases := map[string]struct{ yaml, want string }{
-		"unknown field":      {minimal + "stategy: x\n", "stategy"},
-		"unknown provider":   {strings.Replace(minimal, "provider: groq", "provider: nope", 1), "nope"},
-		"bad strategy":       {strings.Replace(minimal, "    targets:", "    strategy: random\n    targets:", 1), "random"},
-		"slash in alias":     {strings.Replace(minimal, "  fast:", "  a/b:", 1), "a/b"},
-		"no targets":         {"aliases:\n  x: {targets: []}\n", "target"},
-		"bad url":            {strings.Replace(minimal, "https://api.groq.com/openai/v1/", "api.groq.com", 1), "base_url"},
-		"credentials in url": {strings.Replace(minimal, "https://api.groq.com", "https://u:p@api.groq.com", 1), "base_url"},
-		"zero timeout":       {minimal + "timeouts: {stream_header: 0s}\n", "timeout"},
-		"zero first data":    {minimal + "timeouts: {first_data: 0s}\n", "timeout"},
-		"negative idle":      {minimal + "timeouts: {idle: -1s}\n", "idle"},
-		"empty file":         {"", "empty"},
+		"unknown field":           {minimal + "stategy: x\n", "stategy"},
+		"unknown provider":        {strings.Replace(minimal, "provider: groq", "provider: nope", 1), "nope"},
+		"bad strategy":            {strings.Replace(minimal, "    targets:", "    strategy: random\n    targets:", 1), "random"},
+		"slash in alias":          {strings.Replace(minimal, "  fast:", "  a/b:", 1), "a/b"},
+		"no targets":              {"aliases:\n  x: {targets: []}\n", "target"},
+		"bad url":                 {strings.Replace(minimal, "https://api.groq.com/openai/v1/", "api.groq.com", 1), "base_url"},
+		"credentials in url":      {strings.Replace(minimal, "https://api.groq.com", "https://u:p@api.groq.com", 1), "base_url"},
+		"zero timeout":            {minimal + "timeouts: {stream_header: 0s}\n", "timeout"},
+		"zero first data":         {minimal + "timeouts: {first_data: 0s}\n", "timeout"},
+		"negative max concurrent": {minimal + "server: {max_concurrent: -1}\n", "max_concurrent cannot be negative"},
+		"zero body timeout":       {minimal + "server: {body_timeout: 0s}\n", "body_timeout must be positive"},
+		"negative body timeout":   {minimal + "server: {body_timeout: -1s}\n", "body_timeout must be positive"},
+		"negative idle":           {minimal + "timeouts: {idle: -1s}\n", "idle"},
+		"provider zero header":    {withTimeouts("{header: 0s}"), `provider "groq": every timeout must be positive`},
+		"provider zero stream":    {withTimeouts("{stream_header: 0s}"), "every timeout must be positive"},
+		"provider zero data":      {withTimeouts("{first_data: 0s}"), "every timeout must be positive"},
+		"provider negative idle":  {withTimeouts("{idle: -1s}"), `provider "groq": timeouts.idle cannot be negative`},
+		"provider unknown field":  {withTimeouts("{headr: 1s}"), "headr"},
+		"empty file":              {"", "empty"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

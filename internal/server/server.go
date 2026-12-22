@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +35,10 @@ type Server struct {
 	metrics *metrics.Registry
 	started time.Time
 	access  atomic.Pointer[slog.Logger] // nil: no access log
+
+	// The lock keeps the count and the gauge published from it in step.
+	admitMu  sync.Mutex
+	admitted int64 // chat requests past authentication and the limit
 }
 
 // New loads the configuration file and builds the server.
@@ -70,7 +75,7 @@ func (s *Server) SetAccessLog(l *slog.Logger) { s.access.Store(l) }
 // Handler returns the routes. Only /v1/ is protected by the gateway key.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", s.track(s.auth(s.proxy.Chat)))
+	mux.HandleFunc("POST /v1/chat/completions", s.track(s.auth(s.admitting(s.proxy.Chat))))
 	mux.HandleFunc("GET /v1/models", s.auth(s.models))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "ok"})
@@ -97,6 +102,7 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *config.Conf
 			// Constant time, so the key cannot be guessed by timing.
 			if !ok || subtle.ConstantTimeCompare([]byte(key), []byte(os.Getenv(env))) != 1 {
 				const code = "invalid_api_key"
+				skipBody(w, r, cfg)
 				if rec := metrics.RequestFrom(r.Context()); rec != nil {
 					rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, http.StatusUnauthorized, code
 				}
@@ -104,6 +110,60 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *config.Conf
 				return
 			}
 		}
+		next(w, r, cfg)
+	}
+}
+
+// skipBody readies the refusal of a request whose body is not read, so that a
+// client still uploading gets it at once. After the handler net/http reads
+// what is left of an unread body, up to 256 KiB, before it sends the answer;
+// it does not when the answer closes the connection, and then reads it only
+// after sending. The read deadline bounds that read, so a client that stalls
+// keeps the connection for body_timeout at most. A client that sends the whole
+// body before reading the answer can still read it, since the body is read.
+func skipBody(w http.ResponseWriter, r *http.Request, cfg *config.Config) {
+	if r.ContentLength == 0 {
+		return
+	}
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cfg.Server.BodyTimeout))
+}
+
+// admit takes a slot, unless cfg has a limit and every slot is taken. The limit
+// is the one of the request's own configuration, so a reload applies to new
+// requests and never stops those already admitted.
+func (s *Server) admit(cfg *config.Config) (release func(), ok bool) {
+	s.admitMu.Lock()
+	defer s.admitMu.Unlock()
+	if limit := cfg.Server.MaxConcurrent; limit > 0 && s.admitted >= int64(limit) {
+		return nil, false
+	}
+	s.admitted++
+	s.metrics.SetAdmitted(s.admitted)
+	return func() {
+		s.admitMu.Lock()
+		defer s.admitMu.Unlock()
+		s.admitted--
+		s.metrics.SetAdmitted(s.admitted)
+	}, true
+}
+
+// admitting runs next only if the request is admitted, and otherwise answers at
+// once, without reading the body or calling a provider.
+func (s *Server) admitting(next func(http.ResponseWriter, *http.Request, *config.Config)) func(http.ResponseWriter, *http.Request, *config.Config) {
+	return func(w http.ResponseWriter, r *http.Request, cfg *config.Config) {
+		release, ok := s.admit(cfg)
+		if !ok {
+			const code = "gateway_busy"
+			if rec := metrics.RequestFrom(r.Context()); rec != nil {
+				rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, http.StatusServiceUnavailable, code
+			}
+			skipBody(w, r, cfg)
+			w.Header().Set("Retry-After", "1")
+			proxy.WriteError(w, http.StatusServiceUnavailable, "server_error", code, "gateway is busy, retry later")
+			return
+		}
+		defer release() // also on a panic that aborts the response
 		next(w, r, cfg)
 	}
 }

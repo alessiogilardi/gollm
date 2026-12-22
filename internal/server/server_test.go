@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -748,4 +750,296 @@ func TestPanicIsNoSuccess(t *testing.T) {
 			}
 		})
 	}
+}
+
+// heldUpstream streams one event, then holds the response until the test sends
+// on release (which ends exactly one stream) or the gateway goes away.
+func heldUpstream(t *testing.T) (up *httptest.Server, release chan struct{}, calls *atomic.Int64) {
+	t.Helper()
+	release, calls = make(chan struct{}), new(atomic.Int64)
+	up = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.Copy(io.Discard, r.Body) // so the server notices the gateway leaving
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: one\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+			io.WriteString(w, "data: two\n\n")
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(up.Close)
+	return up, release, calls
+}
+
+// startStream opens a streaming request and waits for its first event, so the
+// request is known to be admitted. It ends with the test at the latest.
+func startStream(t *testing.T, base, key string) (*bufio.Reader, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/v1/chat/completions",
+		strings.NewReader(`{"model":"fast","stream":true}`))
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { res.Body.Close() })
+	br := bufio.NewReader(res.Body)
+	if line, err := br.ReadString('\n'); res.StatusCode != 200 || line != "data: one\n" {
+		t.Fatalf("stream: status %d, first line %q %v", res.StatusCode, line, err)
+	}
+	return br, cancel
+}
+
+// waitAdmitted waits until the gauge reads n: a slot is freed when the handler
+// returns, which can be after the client has seen the end of the response.
+func waitAdmitted(t *testing.T, base string, n int) {
+	t.Helper()
+	want := fmt.Sprintf("\ngollm_admitted_requests %d\n", n)
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		_, body := get(t, base+"/metrics", "")
+		if strings.Contains(body, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("admitted requests never became %d:\n%s", n, body)
+		}
+	}
+}
+
+func wantBusy(t *testing.T, res *http.Response, body string) {
+	t.Helper()
+	var e struct{ Error struct{ Type, Code string } }
+	if err := json.Unmarshal([]byte(body), &e); err != nil || res.StatusCode != 503 ||
+		res.Header.Get("Retry-After") != "1" || e.Error.Type != "server_error" || e.Error.Code != "gateway_busy" {
+		t.Errorf("want 503 gateway_busy: %d, Retry-After %q, %s", res.StatusCode, res.Header.Get("Retry-After"), body)
+	}
+}
+
+func TestBusyIsImmediate(t *testing.T) {
+	up, _, calls := heldUpstream(t)
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(up.URL, "fast", "server: {max_concurrent: 2}"))
+	startStream(t, ts.URL, "")
+	startStream(t, ts.URL, "")
+
+	start := time.Now()
+	res, body := chat(t, ts.URL, "", `{"model":"fast","stream":true}`)
+	if d := time.Since(start); d >= 100*time.Millisecond {
+		t.Errorf("rejected after %v", d)
+	}
+	wantBusy(t, res, body)
+	if n := calls.Load(); n != 2 {
+		t.Errorf("upstream calls = %d, want 2", n)
+	}
+	if code, _ := get(t, ts.URL+"/healthz", ""); code != 200 {
+		t.Errorf("healthz: %d", code)
+	}
+	_, body = get(t, ts.URL+"/stats", "")
+	var st statsView
+	if err := json.Unmarshal([]byte(body), &st); err != nil || len(st.Requests) != 1 {
+		t.Fatalf("stats: %v %s", err, body)
+	}
+	if r := st.Requests[0]; r.Outcome != "rejected" || r.Status != 503 || r.Reason != "gateway_busy" || len(r.Attempts) != 0 {
+		t.Errorf("request = %+v", r)
+	}
+	waitAdmitted(t, ts.URL, 2)
+}
+
+func TestCancelFreesSlot(t *testing.T) {
+	up, _, _ := heldUpstream(t)
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(up.URL, "fast", "server: {max_concurrent: 2}"))
+	_, cancel := startStream(t, ts.URL, "")
+	startStream(t, ts.URL, "")
+
+	cancel()
+	waitAdmitted(t, ts.URL, 1)
+	startStream(t, ts.URL, "")
+}
+
+func TestErrorsFreeSlot(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.Contains(string(body), `"hang"`):
+			<-r.Context().Done()
+		case strings.Contains(string(body), `"cut"`):
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: a\n\n")
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"choices":[]}`)
+		}
+	}))
+	defer up.Close()
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(up.URL, "fast", "server: {max_concurrent: 1}\ntimeouts: {header: 100ms}"))
+
+	for i, body := range []string{`{"model":`, `{"model":"p/hang"}`, `{"model":"p/cut","stream":true}`} {
+		res, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.ReadAll(res.Body) // fails for the interrupted stream
+		res.Body.Close()
+		if want := []int{400, 504, 200}[i]; res.StatusCode != want {
+			t.Errorf("%s: status %d, want %d", body, res.StatusCode, want)
+		}
+		waitAdmitted(t, ts.URL, 0)
+		if res, out := chat(t, ts.URL, "", `{"model":"fast"}`); res.StatusCode != 200 {
+			t.Errorf("after %s: %d %s", body, res.StatusCode, out)
+		}
+		waitAdmitted(t, ts.URL, 0)
+	}
+}
+
+func TestUnauthorizedDoesNotTakeSlot(t *testing.T) {
+	up, _, _ := heldUpstream(t)
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	t.Setenv("TEST_GATEWAY_KEY", "gateway-secret")
+	_, ts, _ := setup(t, yamlFor(up.URL, "fast", "server: {api_key_env: TEST_GATEWAY_KEY, max_concurrent: 1}"))
+	startStream(t, ts.URL, "gateway-secret")
+
+	if res, body := chat(t, ts.URL, "wrong", `{"model":"fast"}`); res.StatusCode != 401 {
+		t.Errorf("status %d, want 401: %s", res.StatusCode, body)
+	}
+	waitAdmitted(t, ts.URL, 1)
+}
+
+func TestLimitLoweredByReload(t *testing.T) {
+	up, release, _ := heldUpstream(t)
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	s, ts, path := setup(t, yamlFor(up.URL, "fast", "server: {max_concurrent: 3}"))
+	var streams []*bufio.Reader
+	for range 3 {
+		br, _ := startStream(t, ts.URL, "")
+		streams = append(streams, br)
+	}
+
+	writeConfig(t, path, yamlFor(up.URL, "fast", "server: {max_concurrent: 1}"))
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	for active := 3; active > 0; active-- {
+		res, body := chat(t, ts.URL, "", `{"model":"fast","stream":true}`)
+		wantBusy(t, res, body)
+		release <- struct{}{}
+		waitAdmitted(t, ts.URL, active-1)
+	}
+	for _, br := range streams {
+		if rest, err := io.ReadAll(br); err != nil || string(rest) != "\ndata: two\n\n" {
+			t.Errorf("rest = %q %v", rest, err)
+		}
+	}
+	startStream(t, ts.URL, "")
+}
+
+// stalledUpload sends the headers of a chat request and half its body, then
+// stops. It returns the response, read whole, and how long it took.
+func stalledUpload(t *testing.T, base, key string) (*http.Response, string, net.Conn, time.Duration) {
+	t.Helper()
+	const body = `{"model":"fast","messages":[]}`
+	conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	auth := ""
+	if key != "" {
+		auth = "Authorization: Bearer " + key + "\r\n"
+	}
+	started := time.Now()
+	fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		auth, len(body), body[:len(body)/2])
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	res, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("no response: %v", err)
+	}
+	out, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, string(out), &bufferedConn{conn, br}, time.Since(started)
+}
+
+// bufferedConn reads through the reader that read the response.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(b []byte) (int, error) { return c.r.Read(b) }
+
+// wantClosedWithin checks that the gateway closes conn within d.
+func wantClosedWithin(t *testing.T, conn net.Conn, d time.Duration) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(d))
+	if n, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("connection still open after %v: %d %v", d, n, err)
+	}
+}
+
+func TestSlowBodyReleasesSlot(t *testing.T) {
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "fast", "server: {max_concurrent: 1, body_timeout: 100ms}"))
+	res, body, conn, d := stalledUpload(t, ts.URL, "")
+	var e struct{ Error struct{ Type, Code string } }
+	if err := json.Unmarshal([]byte(body), &e); err != nil || res.StatusCode != 408 || e.Error.Code != "body_timeout" {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if d > time.Second {
+		t.Errorf("answered after %v", d)
+	}
+	wantClosedWithin(t, conn, 2*time.Second)
+	waitAdmitted(t, ts.URL, 0)
+	if res, out := chat(t, ts.URL, "", `{"model":"fast"}`); res.StatusCode != 200 {
+		t.Errorf("next request: %d %s", res.StatusCode, out)
+	}
+	_, out := get(t, ts.URL+"/stats", "")
+	var st statsView
+	if err := json.Unmarshal([]byte(out), &st); err != nil || len(st.Requests) != 2 {
+		t.Fatalf("stats: %v %s", err, out)
+	}
+	// Most recent first.
+	if r := st.Requests[1]; r.Outcome != "rejected" || r.Status != 408 || r.Reason != "body_timeout" {
+		t.Errorf("request = %+v", r)
+	}
+}
+
+// A refusal that comes before the body is read reaches a client still
+// uploading at once, not after its upload or body_timeout; the connection is
+// then closed within body_timeout.
+func TestEarlyRefusalsDoNotWaitForBody(t *testing.T) {
+	up, _, _ := heldUpstream(t)
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	t.Setenv("TEST_GATEWAY_KEY", "gateway-secret")
+	_, ts, _ := setup(t, yamlFor(up.URL, "fast",
+		"server: {api_key_env: TEST_GATEWAY_KEY, max_concurrent: 1, body_timeout: 1500ms}"))
+
+	res, body, conn, d := stalledUpload(t, ts.URL, "wrong")
+	if res.StatusCode != 401 || !strings.Contains(body, "invalid_api_key") {
+		t.Errorf("want 401: %d %s", res.StatusCode, body)
+	}
+	if d > 500*time.Millisecond {
+		t.Errorf("401 after %v", d)
+	}
+	wantClosedWithin(t, conn, 3*time.Second)
+
+	startStream(t, ts.URL, "gateway-secret")
+	res, body, conn, d = stalledUpload(t, ts.URL, "gateway-secret")
+	wantBusy(t, res, body)
+	if d > 500*time.Millisecond {
+		t.Errorf("503 after %v", d)
+	}
+	wantClosedWithin(t, conn, 3*time.Second)
 }

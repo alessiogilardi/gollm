@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -72,11 +73,15 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 	if rec == nil {
 		rec = &metrics.Request{} // not recorded anywhere
 	}
-	req, ok := parseRequest(w, r, cfg.Server.MaxBodyBytes)
+	req, ok := parseRequest(w, r, cfg.Server.MaxBodyBytes, cfg.Server.BodyTimeout)
 	if !ok {
 		return
 	}
 	rec.Stream = req.stream
+	if _, alias := cfg.Aliases[req.model]; !alias && len(req.model) > maxModelName {
+		reject(w, rec, rejection{http.StatusBadRequest, "model_too_long", "model name too long"})
+		return
+	}
 	plan, err := p.router.Plan(cfg, req.model)
 	if err != nil {
 		reject(w, rec, rejection{http.StatusNotFound, "model_not_found", err.Error()})
@@ -88,6 +93,7 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 	}
 
 	var failures []failure
+	var cache bodyCache
 	for i, target := range plan.Targets {
 		if i == 1 {
 			p.metrics.FailoverStarted(rec.Alias)
@@ -96,7 +102,7 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 			Time: time.Now(), Alias: plan.Alias, Stream: req.stream,
 			Provider: target.Provider, Model: target.Model,
 		}
-		res, fail := p.send(r.Context(), cfg, target, req)
+		res, fail := p.send(r.Context(), cfg, target, req, &cache)
 		if r.Context().Err() != nil {
 			// The client left: that says nothing about the provider, so the
 			// attempt enters only the logical request.
@@ -122,6 +128,11 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 			failures = append(failures, *fail)
 			continue
 		}
+		// Nothing past this point reads the body. The transport keeps the
+		// outgoing request until the response ends, so only releasing the
+		// encoded body frees it while a long answer streams: see heldBody.
+		cache.held.release()
+		req.fields, cache = nil, bodyCache{}
 		p.relay(w, r, cfg, target, req, res, attempt, rec)
 		return
 	}
@@ -168,17 +179,54 @@ func reject(w http.ResponseWriter, rec *metrics.Request, bad rejection) {
 	WriteError(w, bad.status, "invalid_request_error", bad.code, bad.message)
 }
 
-// parseRequest reads the body. On a bad one it answers, notes the refusal in
-// the request carried by the context and returns false. A client that left
-// during the upload is no bad request: it is noted as canceled. It still gets
-// the refusal, since one that only closed its write side can read it, and an
+// errBodyTimeout refuses a body that did not arrive within body_timeout.
+var errBodyTimeout = rejection{http.StatusRequestTimeout, "body_timeout", "request body not received in time"}
+
+// maxModelName bounds a model name that is no configured alias, before it
+// reaches the router and the per-target counters.
+const maxModelName = 256
+
+// parseRequest reads the body within timeout. On a bad one it answers, notes
+// the refusal in the request carried by the context and returns false. A body
+// that does not arrive in time is refused with 408. A client that left during
+// the upload is no bad request: it is noted as canceled. It still gets the
+// refusal, since one that only closed its write side can read it, and an
 // empty handler would answer 200.
-func parseRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, bool) {
+func parseRequest(w http.ResponseWriter, r *http.Request, limit int64, timeout time.Duration) (request, bool) {
+	// Where the writer has no deadlines, as httptest.ResponseRecorder, the
+	// body is read without one.
+	rc := http.NewResponseController(w)
+	until := time.Now().Add(timeout)
+	deadline := rc.SetReadDeadline(until) == nil
 	req, bad := decodeRequest(w, r, limit)
+	if bad != nil && bad.code == "bad_body" && deadline && !time.Now().Before(until) {
+		// A read that failed once the deadline passed failed because of
+		// it, also where net/http reports its own error instead, as for a
+		// chunked body cut in its trailer.
+		bad = &errBodyTimeout
+	}
 	if bad == nil {
+		if deadline {
+			// A deadline left behind would hit the read with which
+			// net/http watches for the client leaving, and cancel the
+			// request in the middle of the answer. net/http clears it
+			// too when that read starts at the end of the body; this
+			// does not rely on it.
+			_ = rc.SetReadDeadline(time.Time{})
+		}
 		return req, true
 	}
+	// After a refusal the deadline stays: it also bounds the reading of what
+	// is left of the body once the handler returns.
 	rec := metrics.RequestFrom(r.Context())
+	if bad.code == "body_timeout" {
+		// Checked first: the expired read also cancels the request context.
+		// The rest of the body is still on the wire, so the connection
+		// cannot carry another request.
+		w.Header().Set("Connection", "close")
+		reject(w, rec, *bad)
+		return req, false
+	}
 	if bad.code == "bad_body" && r.Context().Err() != nil {
 		WriteError(w, bad.status, "invalid_request_error", bad.code, bad.message)
 		if rec != nil {
@@ -205,13 +253,37 @@ func baseWriter(w http.ResponseWriter) http.ResponseWriter {
 	}
 }
 
+// maxPresize bounds the buffer allocated from the declared Content-Length
+// before any byte of the body has arrived. It covers a 200 KiB prompt; a
+// larger body grows from here as its bytes arrive.
+const maxPresize = 256 << 10
+
 func decodeRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, *rejection) {
 	var req request
-	body, err := io.ReadAll(http.MaxBytesReader(baseWriter(w), r.Body, limit))
+	// A declared length within the limit sizes the buffer at once, so the
+	// body is not copied while it grows; the extra MinRead bytes leave room
+	// for the read that finds the end. The length is only a claim: up to
+	// maxPresize is allocated before the bytes arrive, so a client that
+	// declares a large body and stalls holds little; past it the buffer
+	// grows with the data. Without a length io.ReadAll grows more tightly
+	// than a bytes.Buffer. The limit holds either way.
+	in := http.MaxBytesReader(baseWriter(w), r.Body, limit)
+	var body []byte
+	var err error
+	if n := r.ContentLength; n > 0 && n <= limit {
+		buf := bytes.NewBuffer(make([]byte, 0, min(n, maxPresize)+bytes.MinRead))
+		_, err = buf.ReadFrom(in)
+		body = buf.Bytes()
+	} else {
+		body, err = io.ReadAll(in)
+	}
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			return req, &rejection{http.StatusRequestEntityTooLarge, "body_too_large", "request body too large"}
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return req, &errBodyTimeout
 		}
 		return req, &rejection{http.StatusBadRequest, "bad_body", "cannot read the request body"}
 	}
@@ -282,8 +354,85 @@ func retriable(status int) bool {
 	return status >= 500
 }
 
-// send makes one attempt. It returns either a response or a failure.
-func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Target, req request) (*response, *failure) {
+// bodyCache keeps the encoded body of the last attempt of a request, with
+// what it depends on, so that the next attempt can send it again.
+type bodyCache struct {
+	model string
+	usage bool // stream_options added
+	held  *heldBody
+}
+
+var errBodyReleased = errors.New("request body already released")
+
+// heldBody is an encoded request body that can be let go of while the
+// transport still holds the request: net/http keeps the outgoing request,
+// with its Body and GetBody, until the response body ends. The transport
+// reads the bytes only through bodyReaders, and each drops them once read.
+type heldBody struct {
+	size int64 // fixed: the Content-Length
+	mu   sync.Mutex
+	b    []byte
+}
+
+func newHeldBody(b []byte) *heldBody { return &heldBody{size: int64(len(b)), b: b} }
+
+// open returns a new reader over the body. It is also the request's GetBody,
+// which the transport uses to send the body again on a retry or a redirect;
+// those only happen before a response is chosen, so before release.
+func (h *heldBody) open() (io.ReadCloser, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.b == nil {
+		return nil, errBodyReleased
+	}
+	return &bodyReader{b: h.b}, nil
+}
+
+// release lets go of the body. A reader still sending it keeps its own
+// reference until it reaches the end, so a write in progress is not cut.
+func (h *heldBody) release() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.b = nil
+	h.mu.Unlock()
+}
+
+// bodyReader reads a body once and drops it at the end or on Close. The
+// mutex is there because the transport may close the body from another
+// goroutine than the one writing it.
+type bodyReader struct {
+	mu  sync.Mutex
+	b   []byte
+	off int
+}
+
+func (r *bodyReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.off >= len(r.b) {
+		r.b = nil
+		return 0, io.EOF
+	}
+	n := copy(p, r.b[r.off:])
+	r.off += n
+	if r.off == len(r.b) {
+		r.b = nil // the next read finds off past the end: io.EOF
+	}
+	return n, nil
+}
+
+func (r *bodyReader) Close() error {
+	r.mu.Lock()
+	r.b = nil
+	r.mu.Unlock()
+	return nil
+}
+
+// send makes one attempt. It returns either a response or a failure. The body
+// in cache is reused when the model and the decision on usage are the same.
+func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Target, req request, cache *bodyCache) (*response, *failure) {
 	provider := cfg.Providers[target.Provider]
 	fail := &failure{target: target}
 
@@ -295,23 +444,40 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 			return nil, fail
 		}
 	}
-	body, err := buildBody(req, target.Model, provider.IncludeUsage)
-	if err != nil {
-		fail.reason, fail.class = "cannot encode the request", "network"
-		return nil, fail
+	_, set := req.fields["stream_options"]
+	usage := provider.IncludeUsage && req.stream && !set
+	if cache.held == nil || cache.model != target.Model || cache.usage != usage {
+		// The old body cannot be reused: let it go before encoding the new
+		// one, so the two are not alive together.
+		cache.held.release()
+		*cache = bodyCache{}
+		body, err := buildBody(req, target.Model, usage)
+		if err != nil {
+			fail.reason, fail.class = "cannot encode the request", "network"
+			return nil, fail
+		}
+		*cache = bodyCache{model: target.Model, usage: usage, held: newHeldBody(body)}
 	}
+	held := cache.held
 
 	// This timer covers only the wait for the headers: it is stopped as soon as
 	// they arrive. The wait for the first data has its own, below.
-	timeout := cfg.Timeouts.Header
+	timeouts := cfg.TimeoutsFor(target.Provider)
+	timeout := timeouts.Header
 	if req.stream {
-		timeout = cfg.Timeouts.StreamHeader
+		timeout = timeouts.StreamHeader
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	timer := time.AfterFunc(timeout, func() { cancel(errHeaderTimeout) })
 
-	out, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.BaseURL+"/chat/completions", bytes.NewReader(body))
+	out, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.BaseURL+"/chat/completions", nil)
 	var res *http.Response
+	if err == nil {
+		// Not bytes.NewReader: the request would keep the bytes in its Body
+		// and GetBody for as long as the transport keeps the request.
+		out.Body, err = held.open()
+		out.GetBody, out.ContentLength = held.open, held.size
+	}
 	if err == nil {
 		out.Header.Set("Content-Type", "application/json")
 		if key != "" {
@@ -364,7 +530,7 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	// an error status goes back to the client from its first byte.
 	ok := res.StatusCode/100 == 2
 	events := ok && isSSE(res.Header)
-	timer = time.AfterFunc(cfg.Timeouts.FirstData, func() { cancel(errFirstDataTimeout) })
+	timer = time.AfterFunc(timeouts.FirstData, func() { cancel(errFirstDataTimeout) })
 	buf := make([]byte, bufferSize)
 	n, found, limit := 0, false, false
 	var scan sseScan
@@ -546,7 +712,7 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	left := false // a write to the client failed
 	// The idle timer runs only during the reads: the time spent writing to a
 	// slow client must not look like silence of the provider.
-	idle := cfg.Timeouts.Idle
+	idle := cfg.TimeoutsFor(target.Provider).Idle
 	var timer *time.Timer
 	if idle > 0 {
 		timer = time.AfterFunc(idle, func() { res.cancel(errIdleTimeout) })

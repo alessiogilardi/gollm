@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,8 +11,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,6 +83,13 @@ func start(t *testing.T, extra string, failover bool, ups ...*upstream) *gateway
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serve(t, func() *config.Config { return cfg })
+}
+
+// serve runs a gateway that takes the current configuration at each request,
+// as the server does.
+func serve(t *testing.T, current func() *config.Config) *gateway {
+	t.Helper()
 	g := &gateway{reg: metrics.New(), rt: router.New()}
 	p := New(g.rt, g.reg)
 	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -87,7 +97,7 @@ func start(t *testing.T, extra string, failover bool, ups ...*upstream) *gateway
 		// http.ErrAbortHandler panic of an interrupted stream.
 		rec := g.reg.Begin(time.Now())
 		defer func() { g.reg.Finish(rec, time.Now()) }()
-		p.Chat(w, r.WithContext(metrics.WithRequest(r.Context(), rec)), cfg)
+		p.Chat(w, r.WithContext(metrics.WithRequest(r.Context(), rec)), current())
 	}))
 	t.Cleanup(g.Close)
 	return g
@@ -1502,4 +1512,569 @@ func TestUpstreamIDDoesNotKeepHeader(t *testing.T) {
 	if unsafe.StringData(id) == unsafe.StringData(long) {
 		t.Error("the capped ID shares memory with the header")
 	}
+}
+
+// rawUpstream answers the given statuses in turn and keeps each raw body.
+type rawUpstream struct {
+	*httptest.Server
+	mu     sync.Mutex
+	bodies [][]byte
+}
+
+func rawFake(t *testing.T, statuses ...int) *rawUpstream {
+	t.Helper()
+	u := &rawUpstream{}
+	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		u.mu.Lock()
+		code := statuses[min(len(u.bodies), len(statuses)-1)]
+		u.bodies = append(u.bodies, b)
+		u.mu.Unlock()
+		status(code, okBody)(w, r)
+	}))
+	t.Cleanup(u.Close)
+	return u
+}
+
+func chatOnce(t *testing.T, y, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	cfg, err := config.Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	New(router.New(), metrics.New()).Chat(w, httptest.NewRequest("POST", "/", strings.NewReader(body)), cfg)
+	return w
+}
+
+// The encoded body is reused only for the same decision on include_usage: a
+// failover between a provider that asks for usage and one that does not sends
+// two different bodies.
+func TestBodyReuseRespectsIncludeUsage(t *testing.T) {
+	first, second := fake(t, status(503, "busy")), fake(t, status(200, okBody))
+	y := "providers:\n" +
+		"  p0: {base_url: " + first.URL + "/v1, include_usage: true}\n" +
+		"  p1: {base_url: " + second.URL + "/v1}\n" +
+		"aliases:\n  x:\n    failover: true\n    targets:\n" +
+		"      - {provider: p0, model: m}\n      - {provider: p1, model: m}\n"
+	if w := chatOnce(t, y, streamReq); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if got := first.body.Load().(map[string]any)["stream_options"]; fmt.Sprint(got) != "map[include_usage:true]" {
+		t.Errorf("p0 stream_options = %v", got)
+	}
+	if got, ok := second.body.Load().(map[string]any)["stream_options"]; ok {
+		t.Errorf("p1 must not get stream_options: %v", got)
+	}
+}
+
+// Two targets with the same provider and the same real model get the same
+// bytes.
+func TestBodyReuseSameModel(t *testing.T) {
+	u := rawFake(t, 503, 200)
+	y := "providers:\n  p: {base_url: " + u.URL + "/v1, include_usage: true}\n" +
+		"aliases:\n  x:\n    failover: true\n    targets:\n" +
+		"      - {provider: p, model: m}\n      - {provider: p, model: m}\n"
+	if w := chatOnce(t, y, streamReq); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.bodies) != 2 || !bytes.Equal(u.bodies[0], u.bodies[1]) {
+		t.Fatalf("bodies = %q", u.bodies)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(u.bodies[1], &sent); err != nil || sent["model"] != "m" || sent["stream_options"] == nil {
+		t.Errorf("sent = %v, %v", sent, err)
+	}
+}
+
+// The Content-Length only sizes the read buffer: a missing, false or huge one
+// still reads the real body, within the limit.
+func TestParseWithoutContentLength(t *testing.T) {
+	big := `{"model":"x","messages":[{"role":"user","content":"` + strings.Repeat("a", 300<<10) + `"}]}`
+	parse := func(body string, length, limit int64) (request, *httptest.ResponseRecorder, bool) {
+		r := httptest.NewRequest("POST", "/", strings.NewReader(body))
+		r.ContentLength = length
+		w := httptest.NewRecorder()
+		got, ok := parseRequest(w, r, limit, 30*time.Second)
+		return got, w, ok
+	}
+	if got, w, ok := parse(big, -1, 1<<20); !ok || got.model != "x" {
+		t.Errorf("without Content-Length: %v %s", ok, w.Body.String())
+	}
+	if _, w, ok := parse(big, -1, 100<<10); ok || w.Code != 413 {
+		t.Errorf("without Content-Length, over the limit: %v %d", ok, w.Code)
+	}
+	// A declared length shorter than the body: parseRequest reads all the
+	// reader gives, past the size it was told; net/http would cut it at 10
+	// bytes, as the server case below shows.
+	if got, w, ok := parse(`{"model":"abcdefgh"}`, 10, 1<<20); !ok || got.model != "abcdefgh" {
+		t.Errorf("short Content-Length: %+v %s", got, w.Body.String())
+	}
+	// A declared length within the limit sizes the buffer only up to
+	// maxPresize: a client that declares a large body and stalls holds little.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if got, w, ok := parse(`{"model":"x"}`, 64<<20, 128<<20); !ok || got.model != "x" {
+		t.Errorf("large Content-Length: %v %s", ok, w.Body.String())
+	}
+	runtime.ReadMemStats(&after)
+	if n := after.TotalAlloc - before.TotalAlloc; n > 8<<20 {
+		t.Errorf("a 64 MiB Content-Length allocated %d bytes", n)
+	}
+	// A declared length past the limit must not size the buffer.
+	if got, w, ok := parse(`{"model":"x"}`, 1<<40, 1<<20); !ok || got.model != "x" {
+		t.Errorf("huge Content-Length: %v %s", ok, w.Body.String())
+	}
+
+	// The same through a real server: the body sent chunked, then a
+	// Content-Length of 10 with 20 bytes after it.
+	g := start(t, "", false, fake(t, status(200, okBody)))
+	r, err := http.NewRequest("POST", g.URL, io.MultiReader(strings.NewReader(big)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ContentLength = -1
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Errorf("chunked body: %d", res.StatusCode)
+	}
+	conn, err := net.Dial("tcp", g.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"+`{"model":"abcdefgh"}`)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	res, err = http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 400 {
+		t.Errorf("false Content-Length: %d", res.StatusCode)
+	}
+}
+
+// Escapes, non-ASCII text and JSON nested in strings reach the provider with
+// the same value.
+func TestUnicodeAndEscapesPreserved(t *testing.T) {
+	u := fake(t, status(200, okBody))
+	g := start(t, "", false, u)
+	body := `{"model":"x","messages":[` +
+		`{"role":"user","content":"perch\u00e8 \\\" \u2028 caf\u00e9 😀 \ud83d\ude00 <>&"},` +
+		`{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",` +
+		`"function":{"name":"f","arguments":"{\"a\":[1,{\"b\":\"\\u00e8\"}],\"q\":\"\\\"\"}"}}]}],` +
+		`"tools":[{"type":"function","function":{"name":"f","parameters":` +
+		`{"type":"object","properties":{"a":{"type":"array","items":{}}}}}}],"temperature":1e-3}`
+	if res, out := g.post(t, body); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, out)
+	}
+	var want map[string]any
+	if err := json.Unmarshal([]byte(body), &want); err != nil {
+		t.Fatal(err)
+	}
+	want["model"] = "real0"
+	if got := u.body.Load().(map[string]any); !reflect.DeepEqual(got, want) {
+		t.Errorf("sent = %v\nwant %v", got, want)
+	}
+}
+
+// A name that is no configured alias is bounded: it would otherwise reach the
+// router and the per-target counters as it came.
+func TestModelTooLong(t *testing.T) {
+	g := start(t, "", true, fake(t, status(200, okBody)))
+	long := strings.Repeat("a", maxModelName+1)
+	res, body := g.post(t, `{"model":"`+long+`"}`)
+	var e struct{ Error struct{ Type, Code string } }
+	if err := json.Unmarshal([]byte(body), &e); err != nil || res.StatusCode != 400 ||
+		e.Error.Type != "invalid_request_error" || e.Error.Code != "model_too_long" {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if strings.Contains(body, long) {
+		t.Error("the error must not echo the name")
+	}
+	if targets := g.reg.Snapshot().Targets; len(targets) != 0 {
+		t.Errorf("targets = %+v", targets)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 400 || rec.Reason != "model_too_long" ||
+		len(rec.Attempts) != 0 || rec.Alias != "" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+// A passthrough name of exactly maxModelName bytes is still forwarded.
+func TestModelAtLimitIsForwarded(t *testing.T) {
+	u := fake(t, status(200, okBody))
+	g := start(t, "", true, u)
+	model := "p0/" + strings.Repeat("m", maxModelName-len("p0/"))
+	if res, body := g.post(t, `{"model":"`+model+`"}`); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if got := u.body.Load().(map[string]any)["model"]; got != model[len("p0/"):] {
+		t.Errorf("upstream model = %v", got)
+	}
+}
+
+// The limit is for names from clients: a configured alias may be longer.
+func TestLongConfiguredAliasStillWorks(t *testing.T) {
+	alias := strings.Repeat("l", 300)
+	g := start(t, "  "+alias+":\n    targets: [{provider: p0, model: real0}]\n", true, fake(t, status(200, okBody)))
+	if res, body := g.post(t, `{"model":"`+alias+`"}`); res.StatusCode != 200 || body != okBody {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if rec := g.request(t); rec.Outcome != metrics.OutcomeSuccess || rec.Alias != alias {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+// stall sends the headers of a request and part of its body, then waits.
+func stall(t *testing.T, addr, partial string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"+partial)
+	return conn
+}
+
+// A body that does not arrive within body_timeout is refused with 408, and
+// the gateway refused it: the client did not leave.
+func TestBodyTimeout(t *testing.T) {
+	for name, partial := range map[string]string{
+		"content length": fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(req), req[:10]),
+		"chunked":        "Transfer-Encoding: chunked\r\n\r\n5\r\n" + req[:5] + "\r\n",
+		// net/http reports the expired read in the trailer as its own error.
+		"chunked trailer": fmt.Sprintf("Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n", len(req), req),
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := fake(t, status(200, okBody))
+			g := start(t, "server: {body_timeout: 100ms}\n", true, u)
+			conn := stall(t, g.Listener.Addr().String(), partial)
+			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			started := time.Now()
+			res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(res.Body)
+			if d := time.Since(started); d > time.Second {
+				t.Errorf("answered after %v", d)
+			}
+			var e struct{ Error struct{ Type, Code string } }
+			if err := json.Unmarshal(body, &e); err != nil || res.StatusCode != 408 || e.Error.Code != "body_timeout" {
+				t.Fatalf("%d %s", res.StatusCode, body)
+			}
+			if !res.Close {
+				t.Error("the connection must be closed: the rest of the body is still on the wire")
+			}
+			rec := g.request(t)
+			if rec.Outcome != metrics.OutcomeRejected || rec.Status != 408 || rec.Reason != "body_timeout" || len(rec.Attempts) != 0 {
+				t.Errorf("request = %+v", rec)
+			}
+			if u.calls.Load() != 0 {
+				t.Error("the upstream must not be called")
+			}
+		})
+	}
+}
+
+// The body deadline ends with the body: a long wait for the provider, or a
+// long stream, is not cut by it.
+func TestBodyDeadlineClearedAfterRead(t *testing.T) {
+	slowStream := sse(func(w io.Writer, flush func(), r *http.Request) {
+		for i := range 3 {
+			time.Sleep(100 * time.Millisecond)
+			fmt.Fprintf(w, "data: %d\n\n", i)
+			flush()
+		}
+	})
+	g := start(t, "server: {body_timeout: 50ms}\n", true, fake(t, slowStream))
+	res, body := g.post(t, streamReq)
+	if res.StatusCode != 200 || body != "data: 0\n\ndata: 1\n\ndata: 2\n\n" {
+		t.Fatalf("%d %q", res.StatusCode, body)
+	}
+	if rec := g.request(t); rec.Outcome != metrics.OutcomeSuccess {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+// perProvider is a configuration with alias "x" failing over the given
+// upstreams in order, each with its own "timeouts" mapping.
+func perProvider(t *testing.T, extra string, ups []*upstream, timeouts ...string) *config.Config {
+	t.Helper()
+	var providers, targets strings.Builder
+	for i, u := range ups {
+		fmt.Fprintf(&providers, "  p%d: {base_url: %s/v1, timeouts: %s}\n", i, u.URL, timeouts[i])
+		fmt.Fprintf(&targets, "      - {provider: p%d, model: real%d}\n", i, i)
+	}
+	y := fmt.Sprintf("providers:\n%saliases:\n  x:\n    failover: true\n    targets:\n%s%s",
+		providers.String(), targets.String(), extra)
+	cfg, err := config.Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// mute never answers.
+func mute(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+
+func near(t *testing.T, what string, got, want time.Duration) {
+	t.Helper()
+	if d := got - want; d < -40*time.Millisecond || d > 40*time.Millisecond {
+		t.Errorf("%s took %v, want about %v", what, got, want)
+	}
+}
+
+func TestPerProviderHeaderTimeout(t *testing.T) {
+	ups := []*upstream{fake(t, mute), fake(t, mute)}
+	cfg := perProvider(t, "timeouts: {header: 120s}\n", ups, "{header: 50ms}", "{header: 150ms}")
+	g := serve(t, func() *config.Config { return cfg })
+	start := time.Now()
+	res, body := g.post(t, req)
+	if d := time.Since(start); res.StatusCode != 504 || d < 180*time.Millisecond || d > 600*time.Millisecond {
+		t.Fatalf("%d after %v: %s", res.StatusCode, d, body)
+	}
+	rec := g.request(t)
+	if len(rec.Attempts) != 2 {
+		t.Fatalf("attempts = %+v", rec.Attempts)
+	}
+	near(t, "first attempt", rec.Attempts[0].Latency, 50*time.Millisecond)
+	near(t, "second attempt", rec.Attempts[1].Latency, 150*time.Millisecond)
+}
+
+// A request keeps the timeouts of the configuration it started with.
+func TestPerProviderTimeoutReload(t *testing.T) {
+	arrived := make(chan struct{}, 2)
+	u := []*upstream{fake(t, func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		mute(w, r)
+	})}
+	const noCooldown = "cooldown: {error: 0s}\n"
+	first := perProvider(t, noCooldown, u, "{header: 50ms}")
+	second := perProvider(t, noCooldown, u, "{header: 300ms}")
+	var current atomic.Pointer[config.Config]
+	current.Store(first)
+	g := serve(t, current.Load)
+	go func() {
+		<-arrived
+		current.Store(second)
+	}()
+	for _, want := range []time.Duration{50 * time.Millisecond, 300 * time.Millisecond} {
+		start := time.Now()
+		if res, body := g.post(t, req); res.StatusCode != 504 {
+			t.Fatalf("%d %s", res.StatusCode, body)
+		}
+		near(t, "request", time.Since(start), want)
+		current.Store(second)
+	}
+}
+
+// The other three timeouts follow the provider too.
+func TestPerProviderPhaseTimeouts(t *testing.T) {
+	headersThenSilence := sse(func(_ io.Writer, _ func(), r *http.Request) { <-r.Context().Done() })
+	for name, tc := range map[string]struct {
+		upstream http.HandlerFunc
+		timeouts string
+		reason   string
+	}{
+		"stream_header": {mute, "{stream_header: 50ms}", "timeout waiting for response headers"},
+		"first_data":    {headersThenSilence, "{first_data: 50ms}", "timeout waiting for the first data"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ups := []*upstream{fake(t, tc.upstream)}
+			cfg := perProvider(t, "", ups, tc.timeouts)
+			g := serve(t, func() *config.Config { return cfg })
+			client := &http.Client{Timeout: 3 * time.Second}
+			res, err := client.Post(g.URL, "application/json", strings.NewReader(streamReq))
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != 504 {
+				t.Fatalf("status = %d", res.StatusCode)
+			}
+			if got := g.request(t).Attempts[0].Error; got != tc.reason {
+				t.Errorf("error = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+	t.Run("idle", func(t *testing.T) {
+		ups := []*upstream{fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+			io.WriteString(w, "data: a\n\n")
+			flush()
+			<-r.Context().Done()
+		}))}
+		cfg := perProvider(t, "", ups, "{idle: 50ms}")
+		g := serve(t, func() *config.Config { return cfg })
+		client := &http.Client{Timeout: 3 * time.Second}
+		res, err := client.Post(g.URL, "application/json", strings.NewReader(streamReq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if _, err := io.ReadAll(res.Body); err == nil {
+			t.Error("the client must see that the stream was truncated")
+		}
+		if got := g.request(t).Attempts[0].Error; got != "idle timeout" {
+			t.Errorf("error = %q, want %q", got, "idle timeout")
+		}
+	})
+}
+
+// liveHeap returns the live heap after a full collection.
+func liveHeap() uint64 {
+	var m runtime.MemStats
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// The encoded body is not kept while the answer streams: the transport holds
+// the outgoing request until the response ends, so the body must not be
+// reachable from it.
+func TestEncodedBodyFreedDuringRelay(t *testing.T) {
+	const size = 16 << 20
+	release := make(chan struct{})
+	defer close(release) // also on a failure, or the server's Close would wait
+	u := &upstream{Server: httptest.NewServer(sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, "data: {\"choices\":[]}\n\n")
+		flush()
+		<-release
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))}
+	t.Cleanup(u.Close)
+	g := start(t, "server: {max_body_bytes: 33554432}\n", false, u)
+	body := `{"model":"x","stream":true,"messages":[{"role":"user","content":"` + strings.Repeat("a", size) + `"}]}`
+
+	before := liveHeap()
+	res, err := http.Post(g.URL, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	line, err := bufio.NewReader(res.Body).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "data:") {
+		t.Fatalf("first line %q, %v", line, err)
+	}
+	// The gateway is now in relay, waiting for the next chunk.
+	during := liveHeap()
+	runtime.KeepAlive(body) // in both samples, so it cannot offset a retained copy
+	grown := int64(during) - int64(before)
+	t.Logf("live heap grew by %.1f MiB", float64(grown)/(1<<20))
+	if grown > size/4 {
+		t.Errorf("live heap grew by %.1f MiB during the relay of a %d MiB prompt",
+			float64(grown)/(1<<20), size>>20)
+	}
+}
+
+// An upstream that answers before reading the body still gets all of it,
+// byte for byte, although the gateway releases the body as soon as the
+// first data arrives.
+func TestEarlyReplyStillGetsWholeBody(t *testing.T) {
+	got := make(chan []byte, 1)
+	u := &upstream{Server: httptest.NewServer(sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, "data: {\"choices\":[]}\n\n")
+		flush()
+		time.Sleep(20 * time.Millisecond) // the gateway is relaying by now
+		b, err := io.ReadAll(r.Body)
+		if err != nil || int64(len(b)) != r.ContentLength {
+			t.Errorf("read %d of %d bytes: %v", len(b), r.ContentLength, err)
+		}
+		got <- b
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))}
+	t.Cleanup(u.Close)
+	g := start(t, "", false, u)
+	prompt := strings.Repeat("è😀\\\"", 1<<20) // ~8 MiB once encoded
+	body := `{"model":"x","stream":true,"messages":[{"role":"user","content":"` + prompt + `"}]}`
+	res, out := g.post(t, body)
+	if res.StatusCode != 200 || !strings.HasSuffix(out, "data: [DONE]\n\n") {
+		t.Fatalf("%d %.200s", res.StatusCode, out)
+	}
+	var sent, want map[string]any
+	if err := json.Unmarshal(<-got, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(body), &want); err != nil {
+		t.Fatal(err)
+	}
+	want["model"] = "real0"
+	if !reflect.DeepEqual(sent, want) {
+		t.Error("the body sent differs from the one received")
+	}
+}
+
+// A redirect sends the body again through GetBody: the same bytes.
+func TestRedirectResendsSameBody(t *testing.T) {
+	var mu sync.Mutex
+	var bodies [][]byte
+	u := &upstream{Server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, b)
+		mu.Unlock()
+		if r.URL.Path == "/v1/chat/completions" {
+			http.Redirect(w, r, "/v1/moved", http.StatusTemporaryRedirect)
+			return
+		}
+		status(200, okBody)(w, r)
+	}))}
+	t.Cleanup(u.Close)
+	g := start(t, "", false, u)
+	if res, out := g.post(t, req); res.StatusCode != 200 || out != okBody {
+		t.Fatalf("%d %s", res.StatusCode, out)
+	}
+	mu.Lock() // the HTTP round trip is no happens-before edge for the race detector
+	defer mu.Unlock()
+	if len(bodies) != 2 || len(bodies[0]) == 0 || !bytes.Equal(bodies[0], bodies[1]) {
+		t.Errorf("bodies = %q", bodies)
+	}
+}
+
+func TestHeldBody(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789"), 100_000)
+	h := newHeldBody(data)
+	r, err := h.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Released while a reader is in the middle: that reader still sends it
+	// all, read from another goroutine as the transport does.
+	first := make([]byte, 10)
+	if _, err := io.ReadFull(r, first); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan []byte)
+	go func() {
+		rest, _ := io.ReadAll(r)
+		done <- rest
+	}()
+	h.release()
+	if got := append(first, <-done...); !bytes.Equal(got, data) {
+		t.Errorf("read %d bytes, want %d identical", len(got), len(data))
+	}
+	if n, err := r.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Errorf("read after the end = %d, %v", n, err)
+	}
+	r.Close()
+	if _, err := h.open(); !errors.Is(err, errBodyReleased) {
+		t.Errorf("open after release: %v", err)
+	}
+	if h.size != int64(len(data)) {
+		t.Errorf("size = %d", h.size)
+	}
+	var nilBody *heldBody
+	nilBody.release() // no panic
 }

@@ -99,6 +99,43 @@ il ritardo aggiunto, p95 delle differenze a coppie con l'accesso diretto (`added
 | `fa924b0` (fase 2) | loadtest: ok SSE, 10 client, `-poll-stats 1s` | 31200 / 31200 | fine 22,9 (22,4–23,9) | — | 1,6 (1,5–1,7) | 23,0 (22,9–23,3) | 222 (222–225) | 1,13 (0,98–1,23) / 0,91 (0,31–1,01) | RSS all'inizio 12,4; CPU 6,0 s; 3 esecuzioni |
 | `fa924b0` (fase 2) | loadtest: ok SSE, 10 client, `--access-log` | 31200 / 31200 | fine 23,2 (23,0–23,4) | — | 1,5 (1,3–1,6) | 23,1 (22,6–23,2) | 221 (221–223) | 1,10 (0,86–1,11) / 0,53 (0,45–0,84) | RSS all'inizio 12,4; CPU 5,9 s; stderr su file; 3 esecuzioni |
 | Raspberry Pi 3 (da compilare a mano) | | | | | | | | | |
+| `1386d03` (inizio fase 3) | memtest: SSE, 50 stream, 4 KiB | 250 / 250 | picco 26,6 (26,6–27,0) | — | — | — | — | — | a riposo 12,4, dopo 26,7 |
+| `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 4 KiB | 250 / 250 | picco 26,8 (26,4–27,1) | — | — | — | — | — | a riposo 12,5, dopo 26,9 |
+| `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 4 KiB, `GOMEMLIMIT=48MiB` | 250 / 250 | picco 27,2 (26,9–27,8) | — | — | — | — | — | a riposo 12,5, dopo 27,2 |
+| `1386d03` (inizio fase 3) | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 58,5 (56,3–59,6) | — | — | — | — | — | a riposo 12,4, dopo 58,7 |
+| `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 55,1 (52,4–56,0) | — | — | — | — | — | a riposo 12,3, dopo 55,2; **sopra i 50 MiB del criterio di uscita** |
+| `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 200 KiB, `GOMEMLIMIT=48MiB` | 250 / 250 | picco 51,9 (51,4–52,4) | — | — | — | — | — | a riposo 12,4, dopo 51,9 |
+| `2cbd633` (prima della correzione finale) | memtest: SSE, 50 stream, 4 KiB | 250 / 250 | picco 26,7 (25,2–27,1) | — | — | — | — | — | stessa sessione della riga `b69b028` |
+| `b69b028` (correzione finale) | memtest: SSE, 50 stream, 4 KiB | 250 / 250 | picco 26,2 (25,4–26,3) | — | — | — | — | — | a riposo 12,3 |
+| `2cbd633` (prima della correzione finale) | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 53,8 (52,3–54,4) | — | — | — | — | — | stessa sessione della riga `b69b028` |
+| `b69b028` (correzione finale) | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 54,1 (53,3–54,7) | — | — | — | — | — | a riposo 12,3, dopo 54,1; **sopra i 50 MiB del criterio di uscita** |
+| `2cbd633` (prima della correzione finale) | memtest: SSE, 50 stream, 200 KiB, `GOMEMLIMIT=48MiB` | 150 / 150 | picco 51,8 (51,3–52,5) | — | — | — | — | — | 3 esecuzioni |
+| `b69b028` (correzione finale) | memtest: SSE, 50 stream, 200 KiB, `GOMEMLIMIT=48MiB` | 150 / 150 | picco 52,1 (50,6–52,4) | — | — | — | — | — | 3 esecuzioni |
+| `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 200 KiB, `GOGC=50` | 250 / 250 | picco 50,0 (49,5–51,6) | — | — | — | — | — | a riposo 12,5, dopo 50,0 |
+| `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 200 KiB, `GOGC=20` | 250 / 250 | picco 47,1 (46,3–47,2) | — | — | — | — | — | a riposo 13,1, dopo 47,2 |
+| `e9b4293` (fine fase 3) | pressione: SSE, 50 stream, 1 MiB, nessun limite | 150 / 150 | picco 162,7 (158,6–165,8) | — | — | — | — | — | 3 esecuzioni; 50 accettate per esecuzione; a riposo 12,3, dopo 1 s 162,9, dopo 30 s 162,9; `max_body_bytes: 4194304` |
+| `e9b4293` (fine fase 3) | pressione: SSE, 50 stream, 1 MiB, `max_concurrent: 10` | 30 / 30 accettate, 120 rifiutate | picco 53,6 (52,0–55,3) | — | — | — | — | — | 3 esecuzioni; 10 accettate e 40 rifiutate (503 `gateway_busy`) per esecuzione; a riposo 12,3, dopo 1 s 53,7, dopo 30 s 53,7; upstream al massimo 10 |
+| `1386d03` (inizio fase 3) | loadtest: ok SSE, 10 client | 52000 / 52000 | fine 23,0 (21,0–23,4) | — | 1,7 (1,6–1,8) | 23,5 (23,3–23,7) | 222 (221–222) | 1,27 (1,21–1,43) / 1,48 (1,17–1,56) | RSS all'inizio 12,4; CPU 6,3 s |
+| `e9b4293` (fine fase 3) | loadtest: ok SSE, 10 client | 31200 / 31200 | fine 23,2 (23,0–23,4) | — | 1,7 (1,6–1,8) | 23,5 (23,2–23,5) | 222 (221–222) | 1,24 (1,10–1,30) / 0,87 (0,77–1,45) | RSS all'inizio 12,3; CPU 6,4 s; 3 esecuzioni |
+| `1386d03` (inizio fase 3) | loadtest: ok SSE, 50 client | 60000 / 60000 | fine 27,0 (26,7–27,8) | — | 12,8 (12,6–13,6) | 35,8 (35,4–36,7) | 880 (862–886) | 8,54 (8,07–9,16) / 10,22 (9,54–10,75) | RSS all'inizio 12,5; CPU 7,0 s |
+| `e9b4293` (fine fase 3) | loadtest: ok SSE, 50 client | 36000 / 36000 | fine 26,8 (26,5–27,2) | — | 12,0 (10,8–12,0) | 34,3 (33,2–34,8) | 903 (898–925) | 7,77 (7,08–7,84) / 9,32 (8,41–9,48) | RSS all'inizio 12,5; CPU 6,3 s; 3 esecuzioni |
+| `1386d03` (inizio fase 3) | loadtest: ok JSON, 10 client | 52000 / 52000 | fine 23,1 (22,7–23,3) | — | 27,6 (27,2–28,2) | 27,6 (27,2–28,2) | 215 (213–216) | 5,73 (5,30–6,33) / 5,75 (5,31–6,33) | RSS all'inizio 12,4; CPU 4,1 s |
+| `e9b4293` (fine fase 3) | loadtest: ok JSON, 10 client | 31200 / 31200 | fine 22,9 (22,2–23,0) | — | 26,9 (26,5–27,0) | 26,9 (26,5–27,0) | 217 (217–218) | 5,18 (4,72–5,26) / 5,19 (4,73–5,26) | RSS all'inizio 12,4; CPU 4,0 s; 3 esecuzioni |
+| `1386d03` (inizio fase 3) | loadtest: ok JSON, 50 client | 60000 / 60000 | fine 27,0 (26,5–28,2) | — | 25,0 (23,2–25,4) | 25,0 (23,2–25,4) | 1147 (1137–1158) | 3,73 (2,28–3,94) / 3,73 (2,28–3,94) | RSS all'inizio 12,4; CPU 2,2 s |
+| `e9b4293` (fine fase 3) | loadtest: ok JSON, 50 client | 36000 / 36000 | fine 26,5 (26,4–26,8) | — | 24,9 (24,5–25,0) | 24,9 (24,5–25,0) | 1137 (1136–1143) | 3,52 (3,27–3,86) / 3,52 (3,28–3,86) | RSS all'inizio 12,3; CPU 2,2 s; 3 esecuzioni |
+| `e9b4293` (fine fase 3) | loadtest: ok SSE, 50 client, 200 KiB | 18000 / 18000 | fine 68,0 (66,4–71,3) | — | 25,5 (25,5–26,9) | 46,8 (45,9–47,0) | 659 (640–661) | 14,87 (14,38–14,90) / 14,89 (14,34–15,45) | CPU 5,2 (5,2–5,3) s, di cui utente 1,6 s; 3 esecuzioni |
+| `e9b4293` (fine fase 3) | loadtest: ok SSE, 50 client, 200 KiB, `GOMEMLIMIT=48MiB` | 18000 / 18000 | fine 55,0 (53,0–55,0) | — | 25,6 (25,3–26,7) | 45,9 (45,6–47,1) | 658 (657–666) | 14,67 (14,55–15,35) / 14,46 (14,43–15,17) | CPU 5,2 (5,2–5,2) s, di cui utente 1,5 s; 3 esecuzioni |
+| `e9b4293` (fine fase 3) | loadtest: ok SSE, 50 client, 200 KiB, `GOGC=50` | 18000 / 18000 | fine 55,7 (52,4–56,3) | — | 27,5 (26,9–28,1) | 50,6 (47,4–51,3) | 648 (641–660) | 16,84 (15,57–17,34) / 17,52 (15,67–19,58) | CPU 5,9 (5,9–6,0) s, di cui utente 2,0 s; 3 esecuzioni |
+| `e9b4293` (fine fase 3) | loadtest: ok SSE, 50 client, 200 KiB, `GOGC=20` | 18000 / 18000 | fine 48,4 (47,9–50,1) | — | 28,3 (26,8–29,1) | 50,9 (50,5–52,5) | 652 (640–652) | 16,23 (15,50–17,96) / 20,42 (19,50–20,66) | CPU 7,9 (7,8–8,0) s, di cui utente 3,4 s; 3 esecuzioni |
+| `1386d03` (inizio fase 3) | `BenchmarkChat/4KiB-1attempt` | — | — | 58154 (58036–58424) | — | — | — | — | 128609 (126822–129230) ns/op; 167 allocs/op |
+| `e9b4293` (fine fase 3) | `BenchmarkChat/4KiB-1attempt` | — | — | 51281 (51204–51438) | — | — | — | — | 128301 (127568–129194) ns/op; 161 allocs/op |
+| `1386d03` (inizio fase 3) | `BenchmarkChat/4KiB-2attempts` | — | — | 75383 (74672–76506) | — | — | — | — | 246325 (244752–250677) ns/op; 288 allocs/op |
+| `e9b4293` (fine fase 3) | `BenchmarkChat/4KiB-2attempts` | — | — | 61877 (60972–62201) | — | — | — | — | 241946 (239469–242478) ns/op; 268 allocs/op |
+| `1386d03` (inizio fase 3) | `BenchmarkChat/200KiB-1attempt` | — | — | 1130187 (1125530–1138519) | — | — | — | — | 868645 (697482–880440) ns/op; 205 allocs/op |
+| `e9b4293` (fine fase 3) | `BenchmarkChat/200KiB-1attempt` | — | — | 839005 (835818–855365) | — | — | — | — | 814717 (641630–831401) ns/op; 181 allocs/op |
+| `1386d03` (inizio fase 3) | `BenchmarkChat/200KiB-2attempts` | — | — | 1497370 (1482398–1507798) | — | — | — | — | 1262498 (1162875–1405446) ns/op; 338 allocs/op |
+| `e9b4293` (fine fase 3) | `BenchmarkChat/200KiB-2attempts` | — | — | 915463 (908754–925084) | — | — | — | — | 1017240 (994158–1116019) ns/op; 294 allocs/op |
+| Raspberry Pi 3, fine fase 3 (da compilare a mano: memtest 4 KiB e 200 KiB, con e senza `GOMEMLIMIT=48MiB`, e prova di pressione) | | | | | | | | | |
 
 ## Pause del GC
 
@@ -153,6 +190,79 @@ in modo più severo che le risposte siano complete. Con `--access-log` si aggiun
   codice della fase 2. Resta sopra i 50 MB degli obiettivi (lavoro della fase 3).
 - Il binario passa a 7,45 MiB (7812290 byte), entro gli 8.
 
+## Fase 3
+
+Misure del 2026-12-22, stessa macchina e stessi parametri di «Come si ripete». L'inizio è
+`1386d03` (codice di fase 2 più il benchmark `BenchmarkChat`), la fine `e9b4293`, entrambi con
+`memtest` e `loadtest` di questa fase. `memtest` e benchmark: mediana di 5 esecuzioni; `loadtest`:
+5 all'inizio, 3 alla fine; prova di pressione: 3. Le impostazioni del runtime (`GOMEMLIMIT`,
+`GOGC`) sono date al solo gateway tramite uno script passato come `-bin`, come per le pause del GC.
+Il tracciamento delle richieste (fase 2) è sempre attivo. La prova di pressione:
+
+```sh
+./dist/memtest -bin ./dist/gollmd -streams 50 -prompt 1048576 -recover 30s \
+  -extra-yaml 'server: {max_body_bytes: 4194304}'                     # poi con max_concurrent: 10
+# costo in CPU delle impostazioni del runtime, 3 volte ciascuna
+./dist/loadtest -bin ./dist/gollmd -chunk-delay 1ms -mode sse -clients 50 -prompt 204800 -requests 2000
+```
+
+- Nessuna risposta accettata incompleta. Con `max_concurrent: 10` le 40 richieste oltre il limite
+  ricevono 503 `gateway_busy` e l'upstream non vede mai più di 10 richieste.
+- Byte allocati per richiesta (`BenchmarkChat`): −38,9% con 200 KiB e due tentativi (obiettivo
+  −20%), −25,8% con un tentativo, −17,9% e −11,8% con 4 KiB. `ParseRequest` e `BuildBody` non
+  cambiano (+0,1%; due o tre allocazioni in più in `ParseRequest`, introdotte dalle modifiche di questa fase).
+- Richieste/s entro il 5%: SSE 10 client 222 → 222, SSE 50 client 880 → 903 (+2,6%), JSON 10
+  client 215 → 217 (+1,1%), JSON 50 client 1147 → 1137 (−0,9%). Il ritardo aggiunto non peggiora.
+- Picco con 4 KiB: 26,6 → 26,8 MB, entro i +2 MiB.
+- **Criterio di uscita non raggiunto.** Il picco con 200 KiB senza `GOMEMLIMIT` scende da 58,5 a
+  55,1 MB (−3,4), sopra i 50 MiB (i MB di queste misure sono MiB). La soglia resta 50 MiB. Il
+  compromesso: la riduzione delle copie toglie quasi il 40% delle allocazioni per richiesta, ma il
+  picco di RSS dipende anche da quando il GC restituisce memoria, e il GC con `GOGC=100` lascia
+  crescere l'heap fino al doppio di quello vivo. Le alternative misurate:
+  - `GOMEMLIMIT=48MiB` (il valore di `deploy/gollmd.service`): 51,9 MB, senza costo di CPU
+    misurabile (5,2 s in entrambi i casi nel `loadtest` con 200 KiB). Non è un tetto alla RSS.
+  - `GOGC=50`: 50,0 MB (49,5–51,6), al limite, con il 14% di CPU in più (5,9 s contro 5,2;
+    utente +30%).
+  - `GOGC=20`: 47,1 MB, con il 53% di CPU in più (7,9 s; utente più che doppia) e 13,1 MB a riposo.
+  - `max_concurrent`: limita il picco in proporzione alle richieste ammesse, al prezzo di
+    rifiutare le altre.
+
+  La spec scarta l'impostazione di `GOMEMLIMIT` o `GOGC` dentro il binario (nasconderebbe il costo
+  in CPU e deciderebbe al posto di chi installa), e la riscrittura del solo campo `model` non è
+  stata tentata perché l'obiettivo sui byte allocati era già raggiunto. Il README documenta le
+  opzioni del runtime per il Pi; la verifica vera resta la misura sul Pi.
+- Prova di pressione (50 prompt da 1 MiB): senza limite la RSS arriva a 162,7 MB, con
+  `max_concurrent: 10` a 53,6 MB. In nessuno dei due casi la RSS scende entro 30 s dalla fine
+  della prova: il runtime Go restituisce la memoria al sistema a poco a poco, e su Linux il
+  ritmo può essere diverso. Il `loadtest` con 200 KiB e 50 client finisce a 68,0 MB, sopra il picco di
+  `memtest`, perché ripete le richieste per più tempo.
+- Manca la misura sul Raspberry Pi 3 (riga da compilare a mano nella tabella).
+
+### Correzione finale: il corpo inoltrato durante lo stream
+
+La premessa della spec («il corpo serializzato resta vivo attraverso `res.Request`») era vera solo
+a metà: azzerare `res.Request` non lo liberava, perché il `Transport` di `net/http` tiene la
+richiesta in uscita, con il suo `Body` e il suo `GetBody`, finché la risposta non è finita. Con un
+prompt da 16 MiB tenuto aperto dopo il primo evento l'heap vivo cresceva di 16,1 MiB. `b69b028`
+dà al transport un lettore che lascia andare i byte appena li ha inviati, e un `GetBody` che legge
+da un contenitore svuotato prima dell'inoltro: nella stessa prova l'heap vivo cresce di 0,1 MiB
+(`TestEncodedBodyFreedDuringRelay`). I byte inviati restano identici, anche quando l'upstream
+risponde prima di aver letto il corpo, e i redirect e i nuovi tentativi del transport li inviano
+di nuovo.
+
+`memtest`, stessa sessione, 5 esecuzioni (3 con `GOMEMLIMIT=48MiB`, dato all'ambiente di
+`memtest`, che lo passa al gateway):
+
+- 200 KiB: 53,8 (52,3–54,4) → 54,1 MB (53,3–54,7). Nessuna differenza misurabile.
+- 200 KiB con `GOMEMLIMIT=48MiB`: 51,8 → 52,1 MB.
+- 4 KiB: 26,7 → 26,2 MB.
+
+Il picco di RSS si forma mentre le 50 richieste vengono lette e codificate, quando corpo letto,
+campi decodificati e corpo serializzato sono vivi insieme; quello che si libera dopo, durante lo
+stream, il runtime non lo restituisce subito al sistema. La correzione serve agli stream lunghi
+che si sovrappongono a richieste nuove, non a questa prova. **Il criterio di uscita resta non
+raggiunto**: 54,1 MB senza `GOMEMLIMIT`, contro una soglia di 50 MiB che non cambia.
+
 ## Limiti di queste misure
 
 - In modo JSON il simulatore di `loadtest` invia subito gli header e poi aspetta: `header_ms`
@@ -161,6 +271,5 @@ in modo più severo che le risposte siano complete. Con `--access-log` si aggiun
   portata massima del gateway.
 - Heap vivo, goroutine e connessioni non si leggono dall'esterno senza un endpoint di debug, che
   non c'è: resta una lacuna rispetto a P1. L'heap della tabella sopra viene dalla traccia del GC.
-- La prova di pressione sulla memoria (1 MiB con limite configurato) si rimanda alla fase 3, che
-  introduce il limite.
+- La prova di pressione sulla memoria (1 MiB con limite configurato) è nella sezione «Fase 3».
 - Manca la misura sul Raspberry Pi 3: i valori di un M4 Pro non dicono nulla sui tempi del Pi.

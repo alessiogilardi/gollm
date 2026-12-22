@@ -36,6 +36,11 @@ type Server struct {
 	// APIKeyEnv names the variable holding the gateway key. Empty: no auth.
 	APIKeyEnv    string `yaml:"api_key_env"`
 	MaxBodyBytes int64  `yaml:"max_body_bytes"`
+	// MaxConcurrent caps the chat requests admitted at once. 0: no limit.
+	MaxConcurrent int `yaml:"max_concurrent"`
+	// BodyTimeout bounds the time to receive a request body, from when the
+	// request is admitted.
+	BodyTimeout time.Duration `yaml:"body_timeout"`
 }
 
 // Timeouts bound each phase of the wait for a provider, never the whole
@@ -45,6 +50,42 @@ type Timeouts struct {
 	Header       time.Duration `yaml:"header"`
 	FirstData    time.Duration `yaml:"first_data"` // from the headers to the first data
 	Idle         time.Duration `yaml:"idle"`       // silence while relaying; 0 disables
+}
+
+// TimeoutOverrides are the timeouts a provider sets for itself. A field left
+// out is inherited; nil, unlike 0, means left out.
+type TimeoutOverrides struct {
+	StreamHeader *time.Duration `yaml:"stream_header"`
+	Header       *time.Duration `yaml:"header"`
+	FirstData    *time.Duration `yaml:"first_data"`
+	Idle         *time.Duration `yaml:"idle"`
+}
+
+// over returns t with the fields set in o replaced.
+func (t Timeouts) over(o *TimeoutOverrides) Timeouts {
+	if o == nil {
+		return t
+	}
+	set := func(dst, src *time.Duration) {
+		if src != nil {
+			*dst = *src
+		}
+	}
+	set(&t.StreamHeader, o.StreamHeader)
+	set(&t.Header, o.Header)
+	set(&t.FirstData, o.FirstData)
+	set(&t.Idle, o.Idle)
+	return t
+}
+
+func (t Timeouts) validate() error {
+	if t.Header <= 0 || t.StreamHeader <= 0 || t.FirstData <= 0 {
+		return errors.New("every timeout must be positive")
+	}
+	if t.Idle < 0 {
+		return errors.New("timeouts.idle cannot be negative")
+	}
+	return nil
 }
 
 // Cooldown says for how long a failing target is skipped.
@@ -58,6 +99,9 @@ type Provider struct {
 	BaseURL      string `yaml:"base_url"`
 	APIKeyEnv    string `yaml:"api_key_env"`
 	IncludeUsage bool   `yaml:"include_usage"`
+	// Timeouts override the global ones, field by field.
+	Timeouts *TimeoutOverrides `yaml:"timeouts"`
+	resolved Timeouts          // set by validate
 }
 
 // Alias is a logical model name.
@@ -94,7 +138,7 @@ func Parse(data []byte) (*Config, error) {
 	// Defaults are set before decoding, so that only the keys present in the
 	// file overwrite them and an explicit 0 stays distinguishable.
 	c := &Config{
-		Server:   Server{MaxBodyBytes: 10 << 20},
+		Server:   Server{MaxBodyBytes: 10 << 20, BodyTimeout: 30 * time.Second},
 		Timeouts: Timeouts{StreamHeader: 30 * time.Second, Header: 120 * time.Second, FirstData: 30 * time.Second},
 		Cooldown: Cooldown{RateLimit: time.Minute, Error: 15 * time.Second},
 	}
@@ -113,11 +157,14 @@ func (c *Config) validate() error {
 	if c.Server.MaxBodyBytes <= 0 {
 		return errors.New("server.max_body_bytes must be positive")
 	}
-	if c.Timeouts.Header <= 0 || c.Timeouts.StreamHeader <= 0 || c.Timeouts.FirstData <= 0 {
-		return errors.New("every timeout must be positive")
+	if c.Server.MaxConcurrent < 0 {
+		return errors.New("server.max_concurrent cannot be negative")
 	}
-	if c.Timeouts.Idle < 0 {
-		return errors.New("timeouts.idle cannot be negative")
+	if c.Server.BodyTimeout <= 0 {
+		return errors.New("server.body_timeout must be positive")
+	}
+	if err := c.Timeouts.validate(); err != nil {
+		return err
 	}
 	if c.Cooldown.RateLimit < 0 || c.Cooldown.Error < 0 {
 		return errors.New("cooldown durations cannot be negative")
@@ -133,6 +180,10 @@ func (c *Config) validate() error {
 			return fmt.Errorf("provider %q: base_url must be a plain http(s) URL, without credentials or query", name)
 		}
 		p.BaseURL = strings.TrimRight(p.BaseURL, "/")
+		p.resolved = c.Timeouts.over(p.Timeouts)
+		if err := p.resolved.validate(); err != nil {
+			return fmt.Errorf("provider %q: %w", name, err)
+		}
 		c.Providers[name] = p
 	}
 	for name, a := range c.Aliases {
@@ -160,6 +211,15 @@ func (c *Config) validate() error {
 		c.Aliases[name] = a
 	}
 	return nil
+}
+
+// TimeoutsFor returns the timeouts that apply to a provider: the global ones
+// with its own on top. An unknown provider gets the global ones.
+func (c *Config) TimeoutsFor(provider string) Timeouts {
+	if p, ok := c.Providers[provider]; ok {
+		return p.resolved
+	}
+	return c.Timeouts
 }
 
 // MissingKeys lists the provider key variables that are not set, sorted.
