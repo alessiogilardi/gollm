@@ -115,9 +115,10 @@ aliases:
 | `timeouts.first_data` | `30s` | Attesa dopo gli header fino al primo dato: in una risposta SSE (`text/event-stream`) il primo evento `data:`, altrimenti il primo byte del corpo, anche nelle risposte non in streaming. Deve essere positivo. |
 | `timeouts.idle` | `0s` (spento) | Silenzio massimo del provider fra due letture durante l'inoltro. Il tempo speso a scrivere al client non conta. Non può essere negativo. |
 | `cooldown.rate_limit` | `60s` | Dopo un 429 senza `Retry-After`. |
-| `cooldown.error` | `15s` | Dopo errore di rete, timeout (compreso `idle timeout`), 5xx, un errore dentro una risposta 200 (`upstream stream error`) o `no data before limit`. `0s` lo disattiva. |
+| `cooldown.error` | `15s` | Dopo errore di rete, timeout (compreso `idle timeout`), 5xx, 3xx (redirect), un errore dentro una risposta 200 (`upstream stream error`) o `no data before limit`. `0s` lo disattiva. |
 | `aliases.*.when_all_cooling` | `retry` | Cosa fare quando nessuna destinazione utilizzabile è fuori cooldown: `retry` ci prova comunque, `refuse` risponde subito `all_targets_cooling` (vedi [Strategia e failover](#strategia-e-failover)). |
 | `aliases.*.targets[].unsupported` | `[]` | Capacità che quella destinazione non supporta: `images`, `tools`. Una capacità non dichiarata resta sconosciuta e la destinazione la riceve (vedi [Capacità dichiarate](#capacità-dichiarate)). |
+| `providers.*.headers` | assente | Mappa nome → valore di header statici inviati a ogni richiesta verso quel provider, per esempio `headers: {X-Title: gollm}`. I nomi devono essere token HTTP, senza ripetizioni (maiuscole e minuscole non contano), e i valori senza caratteri di controllo (salvo la tabulazione). Non si possono impostare, qualunque sia la scrittura, `Authorization`, `Content-Type`, `Content-Length`, `Host`, `Connection`, `Transfer-Encoding`, `Upgrade`, `Te`, `Trailer`, `Keep-Alive`, `Proxy-Authorization` e `Proxy-Connection`. I valori non compaiono in log, `/stats` o errori di validazione, che nominano solo l'header. |
 | `providers.*.include_usage` | `false` | Aggiunge `stream_options.include_usage` alle richieste in streaming. |
 | `providers.*.timeouts` | assente | Gli stessi campi di `timeouts`, solo per quel provider: ogni campo assente eredita quello globale, con le stesse regole; `idle: 0s` esplicito spegne l'idle per quel provider. Esempio: `timeouts: {first_data: 90s}`. |
 
@@ -172,7 +173,7 @@ nessun provider. Un alias vincolato (`priority` senza failover) con la prima des
 incompatibile risponde `no_compatible_target`: non passa alla seconda.
 
 - **Si passa alla successiva** con errore di rete, timeout (degli header o del primo dato),
-  401, 403, 404, 408, 429, 5xx, risposta 2xx senza dati e chiave mancante.
+  3xx (vedi [Sicurezza](#sicurezza)), 401, 403, 404, 408, 429, 5xx, risposta 2xx senza dati e chiave mancante.
 - **Gli altri stati** (400 in particolare) tornano al client così come arrivano. Anche il `402`
   (credito esaurito, usato da OpenRouter) rientra in questo caso e **non** fa scattare il failover.
 - **Se falliscono tutti**, il client riceve `429` con `Retry-After` se erano tutti 429, `504` se
@@ -239,6 +240,11 @@ provider, utile per chiedere assistenza anche sui tentativi falliti.
   `server.api_key_env`, sono un errore di configurazione. Due variabili diverse con la stessa
   chiave, fra client o con `server.api_key_env`, fanno fallire avvio e reload: una chiave deve
   indicare un solo client. I messaggi nominano le variabili, mai i valori.
+- Il gateway non segue i redirect dei provider, così la chiave e gli header configurati non
+  raggiungono un'altra destinazione. Una risposta 3xx è un tentativo fallito, con classe
+  `redirect` e cooldown `cooldown.error`, e si passa alla destinazione successiva (se l'alias ha
+  `failover`); il suo corpo e il suo `Location` vengono scartati. Se un provider ha cambiato
+  indirizzo, aggiorna `base_url`.
 - Il gateway parla HTTP. Fuori da una rete fidata mettici davanti un proxy con TLS.
 
 ## Contratto del sottoprocesso
@@ -493,7 +499,7 @@ Ogni richiesta finita ha un solo esito:
 | `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto o troppo lungo (`model_too_long`), corpo non arrivato in tempo (`body_timeout`), limite di concorrenza raggiunto (`gateway_busy`), destinazioni tutte in cooldown (`all_targets_cooling`), nessuna destinazione compatibile (`no_compatible_target`) |
 | `upstream_error` | tutte le destinazioni fallite, oppure uno stato che non fa scattare il failover (per esempio 400) inoltrato dal provider |
 | `timeout` | tutte le destinazioni fallite per timeout |
-| `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx o 3xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |
+| `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |
 | `interrupted` | risposta fallita dopo l'invio dello stato: stream interrotto, `idle timeout` o errore dentro una risposta 2xx |
 
 Le metriche Prometheus delle richieste:
@@ -531,7 +537,7 @@ Accanto ai campi di sempre (`uptime_seconds`, `providers`, `targets`, `recent`, 
 
 I tentativi, in `requests[].attempts`, `recent` e `rate_limits`, hanno in più `seq` (da 1 dentro
 la richiesta), `upstream_id` (l'`X-Request-Id` del provider, al massimo 128 byte), `prompt_known`, `completion_known`,
-`usage` e, se non sono riusciti, `class`: `rate_limited`, `http_4xx`, `http_5xx`,
+`usage` e, se non sono riusciti, `class`: `rate_limited`, `http_4xx`, `http_5xx`, `redirect`,
 `timeout_header`, `timeout_first_data`, `timeout_idle`, `network`, `missing_key`,
 `stream_interrupted`, `stream_error` o `canceled`. Nei tentativi di una richiesta
 `provider/modello` il campo `alias` è assente. Un tentativo che fallisce dopo gli header (timeout
