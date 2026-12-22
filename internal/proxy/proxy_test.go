@@ -589,6 +589,24 @@ func TestHeldCommentsLimitByPosition(t *testing.T) {
 	}
 }
 
+// A line that has gone past the limit without being data rules out any data
+// line within it: there is no need to wait for more bytes.
+func TestHeldCommentsLimitWithoutLookahead(t *testing.T) {
+	comment := ": " + strings.Repeat(".", maxHeldBytes-1) // 1 byte past the limit, unterminated
+	for _, stall := range []bool{false, true} {
+		g := failsOver(t, shortFirstData, sse(func(w io.Writer, flush func(), r *http.Request) {
+			io.WriteString(w, comment)
+			flush()
+			if stall {
+				<-r.Context().Done()
+			}
+		}), "no data before limit")
+		if g.rt.Remaining(firstTarget) == 0 {
+			t.Errorf("stall %v: the target must be cooled down", stall)
+		}
+	}
+}
+
 // Comments below the limit, in several reads, must all reach the client.
 func TestManyHeldCommentsAreForwarded(t *testing.T) {
 	want := strings.Repeat(": "+strings.Repeat(".", 1021)+"\n", 60) + "data: x\n\n"

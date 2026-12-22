@@ -243,13 +243,13 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 			found = n > 0
 		} else {
 			// The limit is on where the first data line starts, so the outcome
-			// does not depend on how the bytes were split into reads. Once
-			// len("data:") bytes past the limit are in, every line that starts
-			// within it can be told apart.
+			// does not depend on how the bytes were split into reads. Past the
+			// limit, only an incomplete line that started within it and may
+			// still turn out to be "data:" is worth waiting for.
 			i := dataLine(buf[line:n], line == 0)
 			found = i >= 0 && line+i <= maxHeldBytes
 			line += lineStart(buf[line:n])
-			limit = !found && (i >= 0 || line > maxHeldBytes || n >= maxHeldBytes+len(dataField))
+			limit = !found && (i >= 0 || n > maxHeldBytes && !maybeData(buf[line:n], line))
 		}
 		if found || limit || err != nil {
 			break
@@ -318,6 +318,16 @@ func dataLine(b []byte, start bool) int {
 		i += j + 1
 	}
 	return -1
+}
+
+// maybeData reports whether the incomplete line b, which starts at offset
+// line of the stream, starts within maxHeldBytes and may still become a
+// "data:" line.
+func maybeData(b []byte, line int) bool {
+	if line == 0 {
+		b = bytes.TrimPrefix(b, bom)
+	}
+	return line <= maxHeldBytes && bytes.HasPrefix(dataField, b)
 }
 
 // lineStart returns the offset in b where its last line starts: after the
