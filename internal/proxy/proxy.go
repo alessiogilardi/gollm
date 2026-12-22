@@ -83,6 +83,14 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 		return
 	}
 	plan, err := p.router.Plan(cfg, req.model)
+	var cooling *router.CoolingError
+	if errors.As(err, &cooling) {
+		if rec != nil {
+			rec.Alias = plan.Alias
+		}
+		refuseCooling(w, rec, cooling)
+		return
+	}
 	if err != nil {
 		reject(w, rec, rejection{http.StatusNotFound, "model_not_found", err.Error()})
 		return
@@ -177,6 +185,26 @@ func reject(w http.ResponseWriter, rec *metrics.Request, bad rejection) {
 		rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, bad.status, bad.code
 	}
 	WriteError(w, bad.status, "invalid_request_error", bad.code, bad.message)
+}
+
+// refuseCooling refuses a request no target can take now: 429 if only quotas
+// stand in the way, otherwise 503, with the time of the first expiry.
+func refuseCooling(w http.ResponseWriter, rec *metrics.Request, e *router.CoolingError) {
+	status := http.StatusServiceUnavailable
+	if e.RateLimited {
+		status = http.StatusTooManyRequests
+	}
+	setRetryAfter(w, e.RetryAfter)
+	const code = "all_targets_cooling"
+	if rec != nil {
+		rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, status, code
+	}
+	WriteError(w, status, "upstream_error", code, "all targets are cooling down, retry later")
+}
+
+// setRetryAfter sets the header in whole seconds, rounded up and at least 1.
+func setRetryAfter(w http.ResponseWriter, wait time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(wait.Seconds())), 1)))
 }
 
 // errBodyTimeout refuses a body that did not arrive within body_timeout.
@@ -852,7 +880,7 @@ func (p *Proxy) allFailed(w http.ResponseWriter, rec *metrics.Request, failures 
 	switch len(failures) {
 	case rateLimited:
 		status = http.StatusTooManyRequests
-		w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(wait.Seconds())), 1)))
+		setRetryAfter(w, wait)
 	case timeouts:
 		status = http.StatusGatewayTimeout
 	}

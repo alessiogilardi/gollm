@@ -113,6 +113,7 @@ aliases:
 | `timeouts.idle` | `0s` (spento) | Silenzio massimo del provider fra due letture durante l'inoltro. Il tempo speso a scrivere al client non conta. Non può essere negativo. |
 | `cooldown.rate_limit` | `60s` | Dopo un 429 senza `Retry-After`. |
 | `cooldown.error` | `15s` | Dopo errore di rete, timeout (compreso `idle timeout`), 5xx, un errore dentro una risposta 200 (`upstream stream error`) o `no data before limit`. `0s` lo disattiva. |
+| `aliases.*.when_all_cooling` | `retry` | Cosa fare quando nessuna destinazione utilizzabile è fuori cooldown: `retry` ci prova comunque, `refuse` risponde subito `all_targets_cooling` (vedi [Strategia e failover](#strategia-e-failover)). |
 | `providers.*.include_usage` | `false` | Aggiunge `stream_options.include_usage` alle richieste in streaming. |
 | `providers.*.timeouts` | assente | Gli stessi campi di `timeouts`, solo per quel provider: ogni campo assente eredita quello globale, con le stesse regole; `idle: 0s` esplicito spegne l'idle per quel provider. Esempio: `timeouts: {first_data: 90s}`. |
 
@@ -136,10 +137,16 @@ una riga finisce con LF, CR o CRLF, e un BOM UTF-8 all'inizio dello stream viene
 
 | Strategia | `failover: false` | `failover: true` |
 |---|---|---|
-| `priority` | Sempre la prima destinazione, anche se è in cooldown. | Dalla prima disponibile, scendendo nella lista. |
+| `priority` | Sempre la prima destinazione; se è in cooldown decide `when_all_cooling`. | Dalla prima disponibile, scendendo nella lista. |
 | `round-robin` | Una destinazione a turno, saltando quelle in cooldown. | Come a sinistra, ma se fallisce prova le altre. |
 
-Con `failover: true`, se tutte le destinazioni sono in cooldown vengono riprovate comunque.
+Se tutte le destinazioni sono in cooldown, con `when_all_cooling: retry` (default) vengono
+riprovate comunque. Con `refuse` il gateway non chiama nessun provider e risponde subito con codice
+`all_targets_cooling`: `429` se sono tutte in cooldown per quota (429), altrimenti `503`, con
+`Retry-After` alla prima scadenza (in secondi, per eccesso, minimo 1).
+
+Un alias `priority` senza failover è vincolato alla prima destinazione: non passa mai a un'altra,
+quindi con `refuse` contano solo il cooldown e la causa della prima.
 
 - **Si passa alla successiva** con errore di rete, timeout (degli header o del primo dato),
   401, 403, 404, 408, 429, 5xx, risposta 2xx senza dati e chiave mancante.
@@ -442,7 +449,7 @@ Ogni richiesta finita ha un solo esito:
 | Esito | Quando |
 |---|---|
 | `success` | risposta completata |
-| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto o troppo lungo (`model_too_long`), corpo non arrivato in tempo (`body_timeout`), limite di concorrenza raggiunto (`gateway_busy`) |
+| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto o troppo lungo (`model_too_long`), corpo non arrivato in tempo (`body_timeout`), limite di concorrenza raggiunto (`gateway_busy`), destinazioni tutte in cooldown (`all_targets_cooling`) |
 | `upstream_error` | tutte le destinazioni fallite, oppure uno stato che non fa scattare il failover (per esempio 400) inoltrato dal provider |
 | `timeout` | tutte le destinazioni fallite per timeout |
 | `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx o 3xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |

@@ -34,7 +34,7 @@ func TestParseAppliesDefaults(t *testing.T) {
 		t.Errorf("cooldown = %+v", c.Cooldown)
 	}
 	a := c.Aliases["fast"]
-	if a.Strategy != Priority || a.Failover {
+	if a.Strategy != Priority || a.Failover || a.WhenAllCooling != Retry {
 		t.Errorf("alias defaults = %+v", a)
 	}
 	if got := c.Providers["groq"].BaseURL; got != "https://api.groq.com/openai/v1" {
@@ -120,6 +120,7 @@ func TestParseRejectsInvalidConfig(t *testing.T) {
 		"unknown field":           {minimal + "stategy: x\n", "stategy"},
 		"unknown provider":        {strings.Replace(minimal, "provider: groq", "provider: nope", 1), "nope"},
 		"bad strategy":            {strings.Replace(minimal, "    targets:", "    strategy: random\n    targets:", 1), "random"},
+		"bad when_all_cooling":    {strings.Replace(minimal, "    targets:", "    when_all_cooling: wait\n    targets:", 1), `unknown when_all_cooling "wait"`},
 		"slash in alias":          {strings.Replace(minimal, "  fast:", "  a/b:", 1), "a/b"},
 		"no targets":              {"aliases:\n  x: {targets: []}\n", "target"},
 		"bad url":                 {strings.Replace(minimal, "https://api.groq.com/openai/v1/", "api.groq.com", 1), "base_url"},
@@ -169,5 +170,15 @@ func TestMissingKeys(t *testing.T) {
 	t.Setenv("TEST_GROQ_KEY", "x")
 	if got := c.MissingKeys(); len(got) != 0 {
 		t.Errorf("missing = %v", got)
+	}
+}
+
+func TestParseAcceptsWhenAllCoolingRefuse(t *testing.T) {
+	c, err := Parse([]byte(strings.Replace(minimal, "    targets:", "    when_all_cooling: refuse\n    targets:", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Aliases["fast"].WhenAllCooling; got != Refuse {
+		t.Errorf("when_all_cooling = %q", got)
 	}
 }

@@ -19,6 +19,12 @@ const (
 	RoundRobin = "round-robin"
 )
 
+// What an alias does when every target it may use is cooling down.
+const (
+	Retry  = "retry"  // try anyway
+	Refuse = "refuse" // answer at once
+)
+
 // Config is the whole configuration file.
 //
 // A Config is never modified after Parse returns it: a reload builds a new one
@@ -106,9 +112,12 @@ type Provider struct {
 
 // Alias is a logical model name.
 type Alias struct {
-	Strategy string   `yaml:"strategy"`
-	Failover bool     `yaml:"failover"`
-	Targets  []Target `yaml:"targets"`
+	Strategy string `yaml:"strategy"`
+	Failover bool   `yaml:"failover"`
+	// WhenAllCooling is Retry or Refuse: what to do when no target is
+	// available because of cooldowns.
+	WhenAllCooling string   `yaml:"when_all_cooling"`
+	Targets        []Target `yaml:"targets"`
 }
 
 // Target is one real model at one provider.
@@ -196,6 +205,12 @@ func (c *Config) validate() error {
 		}
 		if a.Strategy != Priority && a.Strategy != RoundRobin {
 			return fmt.Errorf("alias %q: unknown strategy %q", name, a.Strategy)
+		}
+		if a.WhenAllCooling == "" {
+			a.WhenAllCooling = Retry
+		}
+		if a.WhenAllCooling != Retry && a.WhenAllCooling != Refuse {
+			return fmt.Errorf("alias %q: unknown when_all_cooling %q", name, a.WhenAllCooling)
 		}
 		if len(a.Targets) == 0 {
 			return fmt.Errorf("alias %q: needs at least one target", name)

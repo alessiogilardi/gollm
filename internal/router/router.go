@@ -57,10 +57,21 @@ func New() *Router {
 	}
 }
 
-// Plan resolves an alias, or a direct "provider/model".
+// CoolingError refuses a request for an alias with when_all_cooling: refuse
+// while no target it may use is available.
+type CoolingError struct {
+	RetryAfter  time.Duration // until the first target is available again
+	RateLimited bool          // every target is cooling for a 429
+}
+
+func (e *CoolingError) Error() string { return "all targets are cooling down" }
+
+// Plan resolves an alias, or a direct "provider/model". With a *CoolingError
+// the Plan carries the alias and no target.
 func (r *Router) Plan(c *config.Config, model string) (Plan, error) {
 	if a, ok := c.Aliases[model]; ok {
-		return Plan{Alias: model, Targets: r.order(model, a)}, nil
+		targets, err := r.order(model, a)
+		return Plan{Alias: model, Targets: targets}, err
 	}
 	provider, real, found := strings.Cut(model, "/")
 	if found && real != "" {
@@ -76,10 +87,19 @@ func (r *Router) Plan(c *config.Config, model string) (Plan, error) {
 //	              failover: false          failover: true
 //	priority      always the first one     available ones, in list order
 //	round-robin   next available one       available ones, starting from the next
-func (r *Router) order(alias string, a config.Alias) []config.Target {
+//
+// With no target available, when_all_cooling decides: try them anyway, or
+// return a *CoolingError.
+func (r *Router) order(alias string, a config.Alias) ([]config.Target, error) {
 	// The user picks the provider by hand here: never switch behind their back.
-	if a.Strategy == config.Priority && !a.Failover {
-		return a.Targets[:1]
+	pinned := a.Strategy == config.Priority && !a.Failover
+	refuse := a.WhenAllCooling == config.Refuse
+	if pinned && !refuse {
+		return a.Targets[:1], nil
+	}
+	targets := a.Targets
+	if pinned {
+		targets = targets[:1]
 	}
 
 	r.mu.Lock()
@@ -87,28 +107,44 @@ func (r *Router) order(alias string, a config.Alias) []config.Target {
 
 	start := 0
 	if a.Strategy == config.RoundRobin {
-		start = int(r.next[alias] % uint(len(a.Targets)))
+		start = int(r.next[alias] % uint(len(targets)))
 		r.next[alias]++
 	}
 
 	now := r.now()
-	all := make([]config.Target, 0, len(a.Targets))
-	available := make([]config.Target, 0, len(a.Targets))
-	for i := range a.Targets {
-		t := a.Targets[(start+i)%len(a.Targets)]
+	all := make([]config.Target, 0, len(targets))
+	available := make([]config.Target, 0, len(targets))
+	for i := range targets {
+		t := targets[(start+i)%len(targets)]
 		all = append(all, t)
 		if !r.until[KeyOf(t)].until.After(now) {
 			available = append(available, t)
 		}
 	}
-	// If everything is cooling down, trying anyway beats refusing the request.
 	if len(available) == 0 {
+		if refuse {
+			return nil, r.coolingError(all, now)
+		}
+		// Trying anyway beats refusing the request.
 		available = all
 	}
 	if !a.Failover {
-		return available[:1]
+		return available[:1], nil
 	}
-	return available
+	return available, nil
+}
+
+// coolingError describes targets that are all cooling at now. r.mu is held.
+func (r *Router) coolingError(targets []config.Target, now time.Time) *CoolingError {
+	e := &CoolingError{RateLimited: true}
+	for _, t := range targets {
+		c := r.until[KeyOf(t)]
+		if left := c.until.Sub(now); e.RetryAfter == 0 || left < e.RetryAfter {
+			e.RetryAfter = left
+		}
+		e.RateLimited = e.RateLimited && c.cause == CauseRateLimit
+	}
+	return e
 }
 
 // Cooldown skips a target until the given time. It never shortens a cooldown:

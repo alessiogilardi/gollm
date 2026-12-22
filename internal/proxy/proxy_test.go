@@ -2078,3 +2078,36 @@ func TestHeldBody(t *testing.T) {
 	var nilBody *heldBody
 	nilBody.release() // no panic
 }
+
+func TestAllCoolingResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second router.Cause
+		status int
+	}{
+		{"all rate limited", router.CauseRateLimit, http.StatusTooManyRequests},
+		{"mixed causes", router.CauseError, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := fake(t, status(200, okBody)), fake(t, status(200, okBody))
+			g := start(t, "    when_all_cooling: refuse\n", true, a, b)
+			g.rt.Cooldown(router.Key{Provider: "p0", Model: "real0"}, time.Now().Add(time.Hour), router.CauseRateLimit)
+			g.rt.Cooldown(router.Key{Provider: "p1", Model: "real1"}, time.Now().Add(9500*time.Millisecond), tc.second)
+			res, body := g.post(t, req)
+			if res.StatusCode != tc.status || !strings.Contains(body, `"code":"all_targets_cooling"`) {
+				t.Fatalf("%d %s", res.StatusCode, body)
+			}
+			if got := res.Header.Get("Retry-After"); got != "10" {
+				t.Errorf("Retry-After = %q, want 10", got)
+			}
+			if n := a.calls.Load() + b.calls.Load(); n != 0 {
+				t.Errorf("upstream calls = %d", n)
+			}
+			rec := g.request(t)
+			if rec.Outcome != metrics.OutcomeRejected || rec.Status != tc.status ||
+				rec.Reason != "all_targets_cooling" || rec.Alias != "x" || len(rec.Attempts) != 0 {
+				t.Errorf("request = %+v", rec)
+			}
+		})
+	}
+}

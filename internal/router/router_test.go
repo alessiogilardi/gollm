@@ -1,6 +1,7 @@
 package router
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -163,5 +164,109 @@ func TestCooldownCauseFollowsExpiry(t *testing.T) {
 	r.Cooldown(k, now.Add(time.Hour), CauseError)
 	if got := r.until[k]; got.cause != CauseError || !got.until.Equal(now.Add(time.Hour)) {
 		t.Errorf("after a longer cooldown: %+v", got)
+	}
+}
+
+// refusing returns alias "x" of testConfig with when_all_cooling: refuse, and
+// a router whose clock is stopped at now.
+func refusing(t *testing.T, strategy string, failover bool) (*Router, *config.Config, time.Time) {
+	t.Helper()
+	c := testConfig(t, strategy, failover)
+	a := c.Aliases["x"]
+	a.WhenAllCooling = config.Refuse
+	c.Aliases["x"] = a
+	r, now := New(), time.Now()
+	r.now = func() time.Time { return now }
+	return r, c, now
+}
+
+func cooling(t *testing.T, r *Router, c *config.Config) CoolingError {
+	t.Helper()
+	p, err := r.Plan(c, "x")
+	var e *CoolingError
+	if !errors.As(err, &e) {
+		t.Fatalf("plan = %+v, err = %v, want a CoolingError", p, err)
+	}
+	if p.Alias != "x" || len(p.Targets) != 0 {
+		t.Errorf("plan = %+v, want the alias and no target", p)
+	}
+	return *e
+}
+
+var (
+	first  = Key{Provider: "a", Model: "m1"}
+	second = Key{Provider: "b", Model: "m2"}
+)
+
+func TestRefuseAllRateLimited(t *testing.T) {
+	for _, strategy := range []string{"priority", "round-robin"} {
+		for _, failover := range []bool{false, true} {
+			if strategy == "priority" && !failover {
+				continue // pinned: see TestPinnedRefuse
+			}
+			r, c, now := refusing(t, strategy, failover)
+			r.Cooldown(first, now.Add(30*time.Second), CauseRateLimit)
+			r.Cooldown(second, now.Add(10*time.Second), CauseRateLimit)
+			want := CoolingError{RetryAfter: 10 * time.Second, RateLimited: true}
+			if got := cooling(t, r, c); got != want {
+				t.Errorf("%s failover=%v: %+v, want %+v", strategy, failover, got, want)
+			}
+		}
+	}
+}
+
+func TestRefuseMixed(t *testing.T) {
+	r, c, now := refusing(t, "priority", true)
+	r.Cooldown(first, now.Add(10*time.Second), CauseRateLimit)
+	r.Cooldown(second, now.Add(30*time.Second), CauseError)
+	want := CoolingError{RetryAfter: 10 * time.Second}
+	if got := cooling(t, r, c); got != want {
+		t.Errorf("%+v, want %+v", got, want)
+	}
+}
+
+func TestRefuseRoundRobinPicksAvailable(t *testing.T) {
+	r, c, now := refusing(t, "round-robin", false)
+	r.Cooldown(first, now.Add(time.Hour), CauseRateLimit)
+	for range 2 {
+		if got := plan(t, r, c, "x"); got != "b/m2" {
+			t.Fatalf("plan = %q", got)
+		}
+	}
+	// The index advances on every request, refused ones included.
+	r.Cooldown(second, now.Add(time.Hour), CauseRateLimit)
+	cooling(t, r, c)
+	r.now = func() time.Time { return now.Add(2 * time.Hour) }
+	if got := plan(t, r, c, "x"); got != "b/m2" {
+		t.Errorf("fourth plan = %q, want b/m2", got)
+	}
+}
+
+func TestPinnedRefuse(t *testing.T) {
+	r, c, now := refusing(t, "priority", false)
+	// The second target does not count: neither its expiry nor its cause.
+	r.Cooldown(second, now.Add(time.Second), CauseRateLimit)
+	if got := plan(t, r, c, "x"); got != "a/m1" {
+		t.Fatalf("plan = %q", got)
+	}
+	r.Cooldown(first, now.Add(20*time.Second), CauseError)
+	want := CoolingError{RetryAfter: 20 * time.Second}
+	if got := cooling(t, r, c); got != want {
+		t.Errorf("%+v, want %+v", got, want)
+	}
+	// Also with the second target free.
+	r.now = func() time.Time { return now.Add(2 * time.Second) }
+	want.RetryAfter = 18 * time.Second
+	if got := cooling(t, r, c); got != want {
+		t.Errorf("%+v, want %+v", got, want)
+	}
+}
+
+func TestPinnedRetry(t *testing.T) {
+	c := testConfig(t, "priority", false)
+	r := New()
+	r.Cooldown(first, time.Now().Add(time.Hour), CauseRateLimit)
+	if got := plan(t, r, c, "x"); got != "a/m1" {
+		t.Errorf("plan = %q, want the first target", got)
 	}
 }
