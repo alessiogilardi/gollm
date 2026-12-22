@@ -1597,9 +1597,10 @@ func TestParseWithoutContentLength(t *testing.T) {
 	if _, w, ok := parse(big, -1, 100<<10); ok || w.Code != 413 {
 		t.Errorf("without Content-Length, over the limit: %v %d", ok, w.Code)
 	}
-	// A declared length shorter than the body: parseRequest reads what the
-	// reader gives; net/http would cut it at 10 bytes.
-	if got, w, ok := parse(`{"model":"abcdefgh"}`, 10, 1<<20); ok && got.model != "abcdefgh" {
+	// A declared length shorter than the body: parseRequest reads all the
+	// reader gives, past the size it was told; net/http would cut it at 10
+	// bytes, as the server case below shows.
+	if got, w, ok := parse(`{"model":"abcdefgh"}`, 10, 1<<20); !ok || got.model != "abcdefgh" {
 		t.Errorf("short Content-Length: %+v %s", got, w.Body.String())
 	}
 	// A declared length within the limit sizes the buffer only up to
