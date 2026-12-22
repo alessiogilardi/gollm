@@ -80,8 +80,8 @@ func BenchmarkTailUsage(b *testing.B) {
 			tail.add(delta)
 		}
 		tail.add(final)
-		if prompt, completion := tail.usage(); prompt != 1000 || completion != 200 {
-			b.Fatalf("usage = %d, %d", prompt, completion)
+		if u := tail.usage(); u.Prompt != 1000 || u.Completion != 200 {
+			b.Fatalf("usage = %d, %d", u.Prompt, u.Completion)
 		}
 	}
 }

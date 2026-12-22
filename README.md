@@ -62,9 +62,25 @@ print(reply.choices[0].message.content)
 | `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se configurata |
 | `GET /v1/models` | Elenca gli alias | sì, se configurata |
 | `GET /healthz` | Risponde `{"status":"ok"}` | no |
-| `GET /stats` | Contatori, richieste recenti e 429 in JSON | no |
+| `GET /stats` | Riepilogo del servizio, contatori, richieste recenti e 429 in JSON | no |
 | `GET /metrics` | Formato testuale Prometheus | no |
-| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi | no |
+| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, provider, modelli, 429 e richieste recenti con i tentativi espandibili | no |
+
+### ID di richiesta (`X-Request-ID`)
+
+Ogni risposta di `POST /v1/chat/completions`, errori compresi (401 e 413 per esempio), porta in
+`X-Request-ID` un ID di 16 caratteri esadecimali generato dal gateway. È lo stesso che compare in
+`/stats` e nel log per richiesta; un `X-Request-ID` inviato dal client viene ignorato.
+
+Quando inoltra la risposta di un provider che manda `X-Request-Id`, il gateway lo riporta in
+`X-Upstream-Request-ID`, tagliato a 128 byte senza spezzare un carattere UTF-8: lo stesso valore
+che finisce in `/stats` e nel log, che così restano limitati anche con un provider che manda ID
+enormi. Negli errori generati dal gateway l'header manca: gli ID dei tentativi falliti si leggono
+in `/stats` e nel log.
+
+> **Attenzione, cambio di comportamento:** `X-Request-Id` non contiene più l'ID del provider ma
+> quello del gateway (i nomi degli header non distinguono maiuscole e minuscole). Chi usava quel
+> valore per chiedere assistenza al provider deve leggere `X-Upstream-Request-ID`.
 
 ## Configurazione
 
@@ -132,8 +148,9 @@ Il cooldown riguarda la coppia **provider + modello**.
 
 ### `include_usage`: perché è spento
 
-Senza questo campo molti provider non inviano i token in streaming, e le metriche li contano
-come zero. Accenderlo ha due rischi:
+Senza questo campo molti provider non inviano i token in streaming: i contatori dei token li
+contano come zero, e il dato risulta mancante (`usage`, `usage_partial` e copertura, descritti in
+[Cosa contano le metriche](#cosa-contano-le-metriche)). Accenderlo ha due rischi:
 
 - un provider che non lo riconosce può rispondere `400`, che **non** fa scattare il failover;
 - il client riceve un chunk finale in più, con `choices` vuoto.
@@ -150,6 +167,18 @@ Le richieste in corso continuano con la config con cui sono partite. Se il nuovo
 resta attiva la config precedente. Contatori e cooldown non si azzerano. L'indirizzo di ascolto
 non cambia, e le variabili d'ambiente di un processo avviato nemmeno: per una chiave nuova serve
 un riavvio.
+
+### Log per richiesta (`--access-log`)
+
+Con `--access-log` (spento di default) ogni richiesta a `/v1/chat/completions`, quando finisce,
+scrive su stderr una riga `msg=request` con `id` (lo stesso di `X-Request-ID`), `alias`
+(`_passthrough` per una richiesta `provider/modello`, vuoto se la richiesta è stata rifiutata
+prima di conoscerlo: chiave errata, corpo non valido, modello sconosciuto), `client`
+(per ora vuoto), `outcome`, `status`, `duration_ms`, `first_byte_ms` (`<nil>` se al client non è
+stato scritto nulla), il numero di tentativi (`attempts`) e, per ognuno, `attempt.N.provider`,
+`.model`, `.status`, `.class` e `.upstream_id`. La riga non contiene prompt, risposte o corpi
+d'errore. L'unico valore preso dagli header è `attempt.N.upstream_id`, l'`X-Request-Id` del
+provider, utile per chiedere assistenza anche sui tentativi falliti.
 
 ## Sicurezza
 
@@ -344,16 +373,75 @@ su timeout e 5xx evita che ogni richiesta aspetti un provider bloccato.
 contenuto: poca memoria e nessuna attesa aggiunta allo stream.
 
 **Metriche in RAM, limitate.** Ultimi 100 tentativi, ultimi 100 429, 100 campioni di latenza per
-destinazione, al massimo 200 destinazioni (i nomi passthrough arrivano dai client). Niente
-database e nessuna scrittura sulla SD.
+destinazione, al massimo 200 destinazioni (i nomi passthrough arrivano dai client). Per le
+richieste logiche: le ultime 100, 100 campioni di durata totale e di primo byte, al massimo 200
+valori della label `alias`. Niente database e nessuna scrittura sulla SD.
 
 **Ricarica con puntatore atomico.** La config non viene mai modificata: se ne costruisce una nuova
 e si scambia il puntatore. Nessun lock sul percorso delle richieste.
 
 ### Cosa contano le metriche
 
-Ogni **tentativo** verso un provider è una richiesta: una chiamata con failover ne conta due. La
-latenza è la durata totale, stream compreso.
+Una **richiesta** è una chiamata del client a `POST /v1/chat/completions`, contata da prima
+dell'autenticazione; un **tentativo** è una chiamata a un provider. Una richiesta con failover è
+una sola richiesta con due tentativi, una rifiutata dal gateway ha zero tentativi.
+
+`gollm_requests_total`, `gollm_errors_total` e le altre metriche con label `provider` e `model`
+contano i **tentativi**: una chiamata con failover ne conta due. La loro latenza è la durata
+totale, stream compreso. Se il client se ne va prima della risposta del provider, il tentativo
+non entra in questi contatori (entra solo nella richiesta); se se ne va durante l'inoltro, ci
+entra senza errore, con due eccezioni: uno stato inoltrato pari o superiore a 400 conta comunque
+in `gollm_errors_total`, e se il client se ne va dopo un errore dentro lo stream già inoltrato il
+tentativo resta `stream_error`, con errore e cooldown, e la richiesta resta `interrupted`.
+
+Ogni richiesta finita ha un solo esito:
+
+| Esito | Quando |
+|---|---|
+| `success` | risposta completata |
+| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto |
+| `upstream_error` | tutte le destinazioni fallite, oppure uno stato che non fa scattare il failover (per esempio 400) inoltrato dal provider |
+| `timeout` | tutte le destinazioni fallite per timeout |
+| `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx o 3xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |
+| `interrupted` | risposta fallita dopo l'invio dello stato: stream interrotto, `idle timeout` o errore dentro una risposta 2xx |
+
+Le metriche Prometheus delle richieste:
+
+| Metrica | Tipo | Label | Significato |
+|---|---|---|---|
+| `gollm_client_requests_total` | counter | `alias`, `outcome` | Richieste finite |
+| `gollm_failovers_total` | counter | `alias` | Richieste che hanno avviato un secondo tentativo, contate quando parte |
+| `gollm_inflight_requests` | gauge | nessuna | Richieste in corso, comprese quelle che poi verranno rifiutate |
+| `gollm_usage_coverage_ratio` | gauge | `stream` (`json`, `sse`) | Quota, dall'avvio, delle risposte 2xx completate che hanno comunicato entrambi i conteggi dei token; la serie manca finché non ce n'è nessuna. La label segue il formato della risposta, non il campo `stream` della richiesta: un provider che risponde JSON a una richiesta in streaming conta in `json` |
+
+La label `alias` è un alias configurato, oppure `_passthrough` (richiesta `provider/modello`),
+`_none` (rifiutata prima di conoscere l'alias) o `_other`, che raccoglie i nuovi nomi oltre i 200
+valori diversi. Un alias tolto con un reload conserva i suoi contatori fino al riavvio. Gli ID di
+richiesta non compaiono mai nelle label.
+
+I token di una richiesta sono la somma dei soli conteggi noti. Ogni tentativo dice in `usage` se
+il provider li ha comunicati entrambi (`reported`), solo in parte (`partial`, anche con un oggetto
+`usage` vuoto) o per nulla (`missing`). La richiesta ha `usage_partial: true` se un tentativo che
+può aver consumato token (risposta 2xx, `timeout_first_data`, `timeout_idle`) non è `reported`.
+
+### Cosa aggiunge `/stats`
+
+Accanto ai campi di sempre (`uptime_seconds`, `providers`, `targets`, `recent`, `rate_limits`):
+
+| Campo | Contenuto |
+|---|---|
+| `service` | `inflight`, `outcomes` (richieste per esito), `failovers`, `p95_total_ms` e `p95_first_byte_ms` sugli ultimi 100 campioni, `window` (campioni dietro a `p95_total_ms`), `usage_coverage` (`json` e `sse`, ciascuno `{reported, total}`) |
+| `requests` | le ultime 100 richieste finite, la più recente prima: `id`, `time`, `alias`, `client` (assente fino a quando le chiavi avranno un nome), `stream`, `outcome`, `reason` (il codice di un rifiuto locale), `status`, `duration_ms`, `first_byte_ms` (`null` se non è stato scritto nulla), `prompt_tokens`, `completion_tokens`, `usage_partial` e `attempts` |
+| `evicted_requests` | quante richieste sono uscite da `requests` per far posto alle nuove |
+
+I tentativi, in `requests[].attempts`, `recent` e `rate_limits`, hanno in più `seq` (da 1 dentro
+la richiesta), `upstream_id` (l'`X-Request-Id` del provider, al massimo 128 byte), `prompt_known`, `completion_known`,
+`usage` e, se non sono riusciti, `class`: `rate_limited`, `http_4xx`, `http_5xx`,
+`timeout_header`, `timeout_first_data`, `timeout_idle`, `network`, `missing_key`,
+`stream_interrupted`, `stream_error` o `canceled`. Nei tentativi di una richiesta
+`provider/modello` il campo `alias` è assente. Un tentativo che fallisce dopo gli header (timeout
+del primo dato, nessun dato prima del limite o della fine, connessione persa) ora riporta in
+`status` lo stato ricevuto (per esempio 200), con il guasto in `error` e `class`.
 
 ## Possibili estensioni
 

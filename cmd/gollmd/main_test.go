@@ -79,6 +79,8 @@ func TestExitCodes(t *testing.T) {
 		"invalid env file": {2, []string{"--config", good, "--env-file", configFile(t, "not a pair\n")}},
 		"help":             {0, []string{"--help"}},
 		"port in use":      {1, []string{"--config", good, "--listen", busy.Addr().String()}},
+		// Exit 1, not 2: the flag is known and only the port fails.
+		"access log": {1, []string{"--config", good, "--access-log", "--listen", busy.Addr().String()}},
 	} {
 		if got := exitCode(t, tc.args...); got != tc.want {
 			t.Errorf("%s: exit %d, want %d", name, got, tc.want)

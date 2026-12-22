@@ -46,6 +46,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	path := flags.String("config", os.Getenv("GOLLM_CONFIG"), "configuration file (or GOLLM_CONFIG)")
 	envFile := flags.String("env-file", "", "file with KEY=value lines, for the API keys (the real environment wins)")
 	listen := flags.String("listen", "127.0.0.1:8080", "listen address; port 0 picks a free one")
+	accessLog := flags.Bool("access-log", false, "log one line for every chat request")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
@@ -67,6 +68,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		log.Error("cannot load the configuration", "error", err)
 		return exitConfig
+	}
+	if *accessLog {
+		srv.SetAccessLog(log)
 	}
 
 	listener, err := net.Listen("tcp", *listen)

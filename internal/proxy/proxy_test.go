@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -14,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/alessiogilardi/gollm/internal/config"
 	"github.com/alessiogilardi/gollm/internal/metrics"
@@ -80,7 +83,11 @@ func start(t *testing.T, extra string, failover bool, ups ...*upstream) *gateway
 	g := &gateway{reg: metrics.New(), rt: router.New()}
 	p := New(g.rt, g.reg)
 	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p.Chat(w, r, cfg)
+		// As the server does: the deferred Finish also runs during the
+		// http.ErrAbortHandler panic of an interrupted stream.
+		rec := g.reg.Begin(time.Now())
+		defer func() { g.reg.Finish(rec, time.Now()) }()
+		p.Chat(w, r.WithContext(metrics.WithRequest(r.Context(), rec)), cfg)
 	}))
 	t.Cleanup(g.Close)
 	return g
@@ -989,5 +996,510 @@ func TestStreamErrorAtBoundary(t *testing.T) {
 		if tb.streamError(true, false) != want {
 			t.Errorf("after %q: want %v", before, want)
 		}
+	}
+}
+
+func TestUsageKnown(t *testing.T) {
+	const full = `"usage":{"prompt_tokens":3,"completion_tokens":5}`
+	// Events without "usage", enough to push what came before out of the tail.
+	long := strings.Repeat(`data: {"choices":[{"delta":{"content":"`+strings.Repeat("a", 1000)+`"}}]}`+"\n\n", 40)
+	for _, tc := range []struct {
+		name, usage        string
+		prompt, completion int64
+		state              string
+		split              bool // the response arrives in two chunks, cut inside usage
+		followed           bool // more than the tail follows
+	}{
+		{name: "both", usage: full, prompt: 3, completion: 5, state: "reported"},
+		{name: "zeros", usage: `"usage":{"prompt_tokens":0,"completion_tokens":0}`, state: "reported"},
+		{name: "prompt only", usage: `"usage":{"prompt_tokens":4}`, prompt: 4, state: "partial"},
+		{name: "empty", usage: `"usage":{}`, state: "partial"},
+		{name: "null", usage: `"usage":null`, state: "missing"},
+		{name: "none", usage: `"id":"x"`, state: "missing"},
+		{name: "split", usage: full, prompt: 3, completion: 5, state: "reported", split: true},
+		{name: "outside the tail", usage: full, state: "missing", followed: true},
+	} {
+		object := `{"choices":[],` + tc.usage + `}`
+		for form, body := range map[string]string{
+			"json": object,
+			"sse":  "data: " + object + "\n\ndata: [DONE]\n\n",
+		} {
+			t.Run(tc.name+"/"+form, func(t *testing.T) {
+				if tc.followed {
+					body += long
+				}
+				var tb tailBuffer
+				if tc.split {
+					i := strings.Index(body, "prompt_tokens")
+					tb.add([]byte(body[:i]))
+					tb.add([]byte(body[i:]))
+				} else {
+					tb.add([]byte(body))
+				}
+				u := tb.usage()
+				if u.Prompt != tc.prompt || u.Completion != tc.completion || u.state() != tc.state {
+					t.Errorf("usage = %d, %d, %q; want %d, %d, %q",
+						u.Prompt, u.Completion, u.state(), tc.prompt, tc.completion, tc.state)
+				}
+			})
+		}
+	}
+}
+
+// request returns the last logical request, once the gateway has finished it.
+func (g *gateway) request(t *testing.T) metrics.Request {
+	t.Helper()
+	g.Close() // waits for the handler, which finishes the request
+	requests := g.reg.Snapshot().Requests
+	if len(requests) == 0 {
+		t.Fatal("no request recorded")
+	}
+	return requests[0]
+}
+
+// withID answers like h, with the given provider request ID.
+func withID(id string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", id)
+		h(w, r)
+	}
+}
+
+func TestGuideCase(t *testing.T) {
+	g := start(t, "", true, fake(t, withID("up-1", status(429, `{}`))), fake(t, withID("up-2", status(200, okBody))))
+	res, body := g.post(t, req)
+	if res.StatusCode != 200 || body != okBody {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if got := res.Header.Get("X-Upstream-Request-ID"); got != "up-2" {
+		t.Errorf("X-Upstream-Request-ID = %q", got)
+	}
+	if got := res.Header.Get("X-Request-Id"); got != "" {
+		t.Errorf("the provider's X-Request-Id must not be copied: %q", got)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeSuccess || rec.Status != 200 || rec.Alias != "x" || rec.Stream {
+		t.Errorf("request = %+v", rec)
+	}
+	if len(rec.Attempts) != 2 {
+		t.Fatalf("attempts = %+v", rec.Attempts)
+	}
+	for i, want := range []struct {
+		class, id string
+		status    int
+	}{{"rate_limited", "up-1", 429}, {"", "up-2", 200}} {
+		a := rec.Attempts[i]
+		if a.Seq != i+1 || a.Class != want.class || a.UpstreamID != want.id || a.Status != want.status {
+			t.Errorf("attempt %d = %+v", i+1, a)
+		}
+	}
+	if a := rec.Attempts[1]; !a.PromptKnown || !a.CompletionKnown || a.UsageState != "reported" {
+		t.Errorf("usage of the relayed attempt = %+v", a)
+	}
+	if a := rec.Attempts[0]; a.UsageState != "missing" {
+		t.Errorf("usage of the failed attempt = %q", a.UsageState)
+	}
+	if got := g.reg.Snapshot().Service.Failovers; got != 1 {
+		t.Errorf("failovers = %d", got)
+	}
+}
+
+func TestUnknownModelRejected(t *testing.T) {
+	g := start(t, "", true, fake(t, status(200, okBody)))
+	if res, body := g.post(t, `{"model":"nope"}`); res.StatusCode != 404 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 404 || rec.Reason != "model_not_found" ||
+		len(rec.Attempts) != 0 || rec.Alias != "" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestAllTimeoutsOutcome(t *testing.T) {
+	block := make(chan struct{})
+	slow := func(w http.ResponseWriter, r *http.Request) { <-block }
+	g := start(t, "timeouts: {header: 50ms}\n", true, fake(t, slow), fake(t, slow))
+	t.Cleanup(func() { close(block) })
+	if res, body := g.post(t, req); res.StatusCode != 504 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeTimeout || rec.Status != 504 || len(rec.Attempts) != 2 {
+		t.Errorf("request = %+v", rec)
+	}
+	for _, a := range rec.Attempts {
+		if a.Class != "timeout_header" {
+			t.Errorf("class = %q", a.Class)
+		}
+	}
+}
+
+func TestCanceledDuringRelay(t *testing.T) {
+	u := fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+				io.WriteString(w, "data: a\n\n")
+				flush()
+			}
+		}
+	}))
+	g := start(t, "", true, u)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, g.URL, strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if _, err := res.Body.Read(make([]byte, 64)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeCanceled || len(rec.Attempts) != 1 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if a := rec.Attempts[0]; a.Class != "canceled" || a.Status != 200 || a.Error != "" {
+		t.Errorf("attempt = %+v", a)
+	}
+	if c := g.reg.Snapshot().Service.Coverage["sse"]; c.Total != 0 {
+		t.Errorf("a canceled stream must stay out of the coverage: %+v", c)
+	}
+}
+
+func TestInterruptedOutcome(t *testing.T) {
+	g := start(t, "", false, fake(t, die("data: a\n\n")))
+	res, err := http.Post(g.URL, "application/json", strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(res.Body)
+	res.Body.Close()
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeInterrupted || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "stream_interrupted" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestStreamErrorOutcome(t *testing.T) {
+	g := start(t, "", false, fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, `data: {"choices":[]}`+"\n\n")
+		flush()
+		io.WriteString(w, errorEvent)
+	})))
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 {
+		t.Fatalf("%d %q", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeInterrupted || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "stream_error" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestUsagePartialRequest(t *testing.T) {
+	g := failsOver(t, shortFirstData, sse(func(_ io.Writer, _ func(), r *http.Request) {
+		<-r.Context().Done()
+	}), "timeout waiting for the first data")
+	rec := g.request(t)
+	if !rec.UsagePartial || rec.PromptTokens != 3 || rec.CompletionTokens != 5 || len(rec.Attempts) != 2 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if a := rec.Attempts[0]; a.Class != "timeout_first_data" || a.Status != 200 {
+		t.Errorf("attempt = %+v", a)
+	}
+}
+
+func TestUsageCompleteRequest(t *testing.T) {
+	g := start(t, "", true, fake(t, status(429, `{}`)), fake(t, status(200, okBody)))
+	if res, body := g.post(t, req); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.UsagePartial || rec.PromptTokens != 3 || rec.CompletionTokens != 5 {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestNoUpstreamIDOnGatewayError(t *testing.T) {
+	g := start(t, "", true, fake(t, withID("up-1", status(429, `{}`))), fake(t, withID("up-2", status(429, `{}`))))
+	res, body := g.post(t, req)
+	if res.StatusCode != 429 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if got := res.Header.Get("X-Upstream-Request-ID"); got != "" {
+		t.Errorf("X-Upstream-Request-ID = %q", got)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeUpstreamError || rec.Status != 429 || len(rec.Attempts) != 2 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if rec.Attempts[0].UpstreamID != "up-1" || rec.Attempts[1].UpstreamID != "up-2" {
+		t.Errorf("attempts = %+v", rec.Attempts)
+	}
+}
+
+// A 4xx that goes back to the client is a failed attempt: it has a class.
+func TestForwardedClientErrorClass(t *testing.T) {
+	g := start(t, "", true, fake(t, status(400, `{"error":"bad"}`)), fake(t, status(200, okBody)))
+	if res, body := g.post(t, req); res.StatusCode != 400 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeUpstreamError || len(rec.Attempts) != 1 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if a := rec.Attempts[0]; a.Class != "http_4xx" || a.Status != 400 || a.Error != "" {
+		t.Errorf("attempt = %+v", a)
+	}
+	snap := g.reg.Snapshot()
+	if got := snap.Targets[0].Errors; got != 1 {
+		t.Errorf("errors = %d", got)
+	}
+	if c := snap.Service.Coverage["json"]; c.Total != 0 {
+		t.Errorf("an error status must stay out of the coverage: %+v", c)
+	}
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("a client error must not cool the target down")
+	}
+}
+
+// An error event already forwarded counts even if the client then leaves.
+func TestStreamErrorThenClientLeaves(t *testing.T) {
+	const body = `data: {"choices":[]}` + "\n\n" + errorEvent
+	g := start(t, "", false, fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, body)
+		flush()
+		<-r.Context().Done()
+	})))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, g.URL, strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	got := make([]byte, len(body))
+	if _, err := io.ReadFull(res.Body, got); err != nil || string(got) != body {
+		t.Fatalf("%q %v", got, err)
+	}
+	cancel()
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeInterrupted || len(rec.Attempts) != 1 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if a := rec.Attempts[0]; a.Class != "stream_error" || a.Error != "upstream stream error" {
+		t.Errorf("attempt = %+v", a)
+	}
+	if got := g.reg.Snapshot().Targets[0].Errors; got != 1 {
+		t.Errorf("errors = %d", got)
+	}
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("the target must be cooled down")
+	}
+}
+
+// A client leaving while it uploads the body is no bad request.
+func TestClientLeavesDuringUpload(t *testing.T) {
+	u := fake(t, status(200, okBody))
+	g := start(t, "", true, u)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw := io.Pipe()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, g.URL, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ContentLength = int64(len(req))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if res, err := http.DefaultClient.Do(r); err == nil {
+			res.Body.Close()
+		}
+	}()
+	pw.Write([]byte(req[:10]))
+	for g.reg.Snapshot().Service.Inflight == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	pw.CloseWithError(context.Canceled) // the transport waits for the body
+	<-done
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeCanceled || rec.Reason != "" || rec.Status != 400 || len(rec.Attempts) != 0 {
+		t.Errorf("request = %+v", rec)
+	}
+	if u.calls.Load() != 0 {
+		t.Error("the upstream must not be called")
+	}
+}
+
+// A client that sends a short body and closes only its write side still
+// reads the answer: it must be the refusal, never an implicit 200.
+func TestHalfClosedUploadGetsBadBody(t *testing.T) {
+	g := start(t, "", true, fake(t, status(200, okBody)))
+	conn, err := net.Dial("tcp", g.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		len(req), req[:10])
+	conn.(*net.TCPConn).CloseWrite()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 400 || !strings.Contains(string(body), "bad_body") {
+		t.Errorf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeCanceled || rec.Reason != "" || rec.Status != 400 {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+// A provider that ignores "stream": true answers JSON: its usage counts as
+// JSON coverage, while the attempt keeps the client's stream flag.
+func TestCoverageFollowsResponseFormat(t *testing.T) {
+	g := start(t, "", true, fake(t, status(200, okBody)))
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if !rec.Attempts[0].Stream {
+		t.Errorf("attempt = %+v", rec.Attempts[0])
+	}
+	cov := g.reg.Snapshot().Service.Coverage
+	if cov["json"].Total != 1 || cov["sse"].Total != 0 {
+		t.Errorf("coverage = %+v", cov)
+	}
+}
+
+// flushFails buffers the writes, but the client is gone: the flush fails.
+type flushFails struct{ *httptest.ResponseRecorder }
+
+func (flushFails) FlushError() error { return io.ErrClosedPipe }
+
+// A stream whose last flush fails did not reach the client.
+func TestFailedFlushIsClientLeaving(t *testing.T) {
+	reg := metrics.New()
+	p := New(router.New(), reg)
+	cfg, err := config.Parse([]byte("providers:\n  p0: {base_url: http://up.test/v1}\naliases:\n  x: {targets: [{provider: p0, model: m}]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := reg.Begin(time.Now())
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r = r.WithContext(metrics.WithRequest(r.Context(), rec))
+	const body = `data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5}}` + "\n\ndata: [DONE]\n\n"
+	upCtx, upCancel := context.WithCancelCause(context.Background())
+	res := &response{
+		Response: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader(""))},
+		first: []byte(body), eof: true, ctx: upCtx, cancel: upCancel,
+	}
+	target := cfg.Aliases["x"].Targets[0]
+	p.relay(flushFails{httptest.NewRecorder()}, r, cfg, target, request{model: "x", stream: true}, res,
+		metrics.Attempt{Time: time.Now(), Stream: true}, rec)
+	if rec.Outcome != metrics.OutcomeCanceled || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "canceled" {
+		t.Errorf("request = %+v", rec)
+	}
+	reg.Finish(rec, time.Now())
+	if c := reg.Snapshot().Service.Coverage["sse"]; c.Total != 0 {
+		t.Errorf("a stream the client did not get must stay out of the coverage: %+v", c)
+	}
+}
+
+// A client closing right after the last byte of a complete answer leaves a
+// success.
+func TestClientLeavesAfterLastByte(t *testing.T) {
+	reg := metrics.New()
+	p := New(router.New(), reg)
+	cfg, err := config.Parse([]byte("providers:\n  p0: {base_url: http://up.test/v1}\naliases:\n  x: {targets: [{provider: p0, model: m}]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
+	rec := reg.Begin(time.Now())
+	r = r.WithContext(metrics.WithRequest(ctx, rec))
+	upCtx, upCancel := context.WithCancelCause(context.Background())
+	res := &response{
+		Response: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(okBody[5:]))},
+		first: []byte(okBody[:5]), ctx: upCtx, cancel: upCancel,
+	}
+	w := &cancelOnLastWrite{ResponseRecorder: httptest.NewRecorder(), total: len(okBody), cancel: cancel}
+	target := cfg.Aliases["x"].Targets[0]
+	p.relay(w, r, cfg, target, request{model: "x"}, res, metrics.Attempt{Time: time.Now()}, rec)
+	if w.Body.String() != okBody {
+		t.Fatalf("body = %q", w.Body.String())
+	}
+	if rec.Outcome != metrics.OutcomeSuccess || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+// cancelOnLastWrite cancels the request once the whole body is written.
+type cancelOnLastWrite struct {
+	*httptest.ResponseRecorder
+	total  int
+	cancel context.CancelFunc
+}
+
+func (w *cancelOnLastWrite) Write(b []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(b)
+	if w.Body.Len() >= w.total {
+		w.cancel()
+	}
+	return n, err
+}
+
+// A provider's request ID is kept short, whole runes only, on every path.
+func TestUpstreamIDIsCapped(t *testing.T) {
+	long := "a" + strings.Repeat("é", 512) // a cut at 128 bytes falls inside a rune
+	g := start(t, "", true, fake(t, withID(long, status(500, "{}"))), fake(t, withID(long, status(200, okBody))))
+	res, body := g.post(t, req)
+	if res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if h := res.Header.Get("X-Upstream-Request-ID"); len(h) > 128 || !strings.HasPrefix(long, h) {
+		t.Errorf("header of %d bytes", len(h))
+	}
+	rec := g.request(t)
+	if len(rec.Attempts) != 2 {
+		t.Fatalf("request = %+v", rec)
+	}
+	for _, a := range rec.Attempts {
+		if id := a.UpstreamID; len(id) > 128 || len(id) < 120 || !utf8.ValidString(id) || !strings.HasPrefix(long, id) {
+			t.Errorf("attempt %d: ID of %d bytes, valid UTF-8 %v", a.Seq, len(id), utf8.ValidString(id))
+		}
+	}
+}
+
+// A cut ID is a copy: a slice would keep the whole header alive.
+func TestUpstreamIDDoesNotKeepHeader(t *testing.T) {
+	long := strings.Repeat("a", 1<<20)
+	id := upstreamID(http.Header{"X-Request-Id": {long}})
+	if len(id) != maxUpstreamID {
+		t.Fatalf("len = %d", len(id))
+	}
+	if unsafe.StringData(id) == unsafe.StringData(long) {
+		t.Error("the capped ID shares memory with the header")
 	}
 }

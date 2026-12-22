@@ -2,14 +2,17 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -30,6 +33,7 @@ type Server struct {
 	proxy   *proxy.Proxy
 	metrics *metrics.Registry
 	started time.Time
+	access  atomic.Pointer[slog.Logger] // nil: no access log
 }
 
 // New loads the configuration file and builds the server.
@@ -59,10 +63,14 @@ func (s *Server) Reload() error {
 // Config returns the configuration in use.
 func (s *Server) Config() *config.Config { return s.cfg.Load() }
 
+// SetAccessLog makes the server write one line to l for every logical request,
+// when it ends. A nil l turns it off.
+func (s *Server) SetAccessLog(l *slog.Logger) { s.access.Store(l) }
+
 // Handler returns the routes. Only /v1/ is protected by the gateway key.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", s.auth(s.proxy.Chat))
+	mux.HandleFunc("POST /v1/chat/completions", s.track(s.auth(s.proxy.Chat)))
 	mux.HandleFunc("GET /v1/models", s.auth(s.models))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "ok"})
@@ -88,13 +96,100 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *config.Conf
 			key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 			// Constant time, so the key cannot be guessed by timing.
 			if !ok || subtle.ConstantTimeCompare([]byte(key), []byte(os.Getenv(env))) != 1 {
-				proxy.WriteError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid gateway key")
+				const code = "invalid_api_key"
+				if rec := metrics.RequestFrom(r.Context()); rec != nil {
+					rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, http.StatusUnauthorized, code
+				}
+				proxy.WriteError(w, http.StatusUnauthorized, "authentication_error", code, "invalid gateway key")
 				return
 			}
 		}
 		next(w, r, cfg)
 	}
 }
+
+// track records every request it wraps as a logical request, from before
+// authentication, and returns its ID in X-Request-ID. The request is finished
+// exactly once, even when the handler aborts with a panic.
+func (s *Server) track(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rec := s.metrics.Begin(time.Now())
+		w.Header().Set("X-Request-ID", rec.ID)
+		tw := &trackingWriter{ResponseWriter: w, rec: rec}
+		ctx := metrics.WithRequest(r.Context(), rec)
+		defer func() {
+			p := recover()
+			if rec.Outcome == "" {
+				switch {
+				case ctx.Err() != nil:
+					rec.Outcome = metrics.OutcomeCanceled
+				case p != nil:
+					// A handler that broke off did not succeed.
+					rec.Outcome = metrics.OutcomeInterrupted
+				default:
+					rec.Outcome = metrics.OutcomeSuccess
+				}
+			}
+			s.metrics.Finish(rec, time.Now())
+			if l := s.access.Load(); l != nil {
+				logRequest(l, rec)
+			}
+			if p != nil {
+				panic(p)
+			}
+		}()
+		next(tw, r.WithContext(ctx))
+	}
+}
+
+// logRequest writes the access log line of a finished request. It takes only
+// the fields of the record, never headers or content.
+func logRequest(l *slog.Logger, rec *metrics.Request) {
+	// Dereferenced: the text handler would print the pointer's address.
+	var firstByte any
+	if rec.FirstByteMS != nil {
+		firstByte = *rec.FirstByteMS
+	}
+	attrs := []slog.Attr{
+		slog.String("id", rec.ID),
+		slog.String("alias", rec.Alias),
+		slog.String("client", rec.Client),
+		slog.String("outcome", string(rec.Outcome)),
+		slog.Int("status", rec.Status),
+		slog.Int64("duration_ms", rec.DurationMS),
+		slog.Any("first_byte_ms", firstByte),
+		slog.Int("attempts", len(rec.Attempts)),
+	}
+	for _, a := range rec.Attempts {
+		attrs = append(attrs, slog.Group("attempt."+strconv.Itoa(a.Seq),
+			"provider", a.Provider, "model", a.Model, "status", a.Status,
+			"class", a.Class, "upstream_id", a.UpstreamID))
+	}
+	l.LogAttrs(context.Background(), slog.LevelInfo, "request", attrs...)
+}
+
+// trackingWriter notes when the first byte of the body is written, whoever
+// writes it. Unwrap lets http.NewResponseController reach Flush and the
+// deadlines of the underlying writer.
+type trackingWriter struct {
+	http.ResponseWriter
+	rec *metrics.Request
+}
+
+func (w *trackingWriter) Write(b []byte) (int, error) {
+	if w.rec.FirstByte != 0 {
+		return w.ResponseWriter.Write(b)
+	}
+	// Timed before the write, noted only if a byte got through.
+	at := max(time.Since(w.rec.Time), 1)
+	n, err := w.ResponseWriter.Write(b)
+	if n > 0 {
+		w.rec.FirstByte = at
+	}
+	return n, err
+}
+
+func (w *trackingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) models(w http.ResponseWriter, _ *http.Request, cfg *config.Config) {
 	type model struct {
