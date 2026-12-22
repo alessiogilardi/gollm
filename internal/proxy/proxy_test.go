@@ -1306,3 +1306,38 @@ func TestStreamErrorThenClientLeaves(t *testing.T) {
 		t.Error("the target must be cooled down")
 	}
 }
+
+// A client leaving while it uploads the body is no bad request.
+func TestClientLeavesDuringUpload(t *testing.T) {
+	u := fake(t, status(200, okBody))
+	g := start(t, "", true, u)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw := io.Pipe()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, g.URL, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ContentLength = int64(len(req))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if res, err := http.DefaultClient.Do(r); err == nil {
+			res.Body.Close()
+		}
+	}()
+	pw.Write([]byte(req[:10]))
+	for g.reg.Snapshot().Service.Inflight == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	pw.CloseWithError(context.Canceled) // the transport waits for the body
+	<-done
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeCanceled || rec.Reason != "" || rec.Status != 0 || len(rec.Attempts) != 0 {
+		t.Errorf("request = %+v", rec)
+	}
+	if u.calls.Load() != 0 {
+		t.Error("the upstream must not be called")
+	}
+}

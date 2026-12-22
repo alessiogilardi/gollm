@@ -168,14 +168,22 @@ func reject(w http.ResponseWriter, rec *metrics.Request, bad rejection) {
 }
 
 // parseRequest reads the body. On a bad one it answers, notes the refusal in
-// the request carried by the context and returns false.
+// the request carried by the context and returns false. A client that left
+// during the upload is no bad request: it is noted as canceled, with no answer.
 func parseRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, bool) {
 	req, bad := decodeRequest(w, r, limit)
-	if bad != nil {
-		reject(w, metrics.RequestFrom(r.Context()), *bad)
+	if bad == nil {
+		return req, true
+	}
+	rec := metrics.RequestFrom(r.Context())
+	if bad.code == "bad_body" && r.Context().Err() != nil {
+		if rec != nil {
+			rec.Outcome = metrics.OutcomeCanceled
+		}
 		return req, false
 	}
-	return req, true
+	reject(w, rec, *bad)
+	return req, false
 }
 
 // baseWriter unwraps w down to the server's own writer. MaxBytesReader looks
