@@ -174,6 +174,8 @@ func (h *Headers) UnmarshalYAML(node *yaml.Node) error {
 var forbiddenHeaders = []string{
 	"Authorization", "Content-Type", "Content-Length", "Host", "Connection", "Transfer-Encoding",
 	"Upgrade", "Te", "Trailer", "Keep-Alive", "Proxy-Authorization", "Proxy-Connection",
+	// A compressed response would be relayed without its Content-Encoding.
+	"Accept-Encoding",
 }
 
 // validateHeaders checks the static headers of a provider. Its errors name a

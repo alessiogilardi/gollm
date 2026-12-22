@@ -290,7 +290,7 @@ func TestParseRejectsHeaders(t *testing.T) {
 	}
 	for _, name := range []string{
 		"Authorization", "Content-Type", "Content-Length", "Host", "Connection", "Transfer-Encoding",
-		"Upgrade", "Te", "Trailer", "Keep-Alive", "Proxy-Authorization", "Proxy-Connection",
+		"Upgrade", "Te", "Trailer", "Keep-Alive", "Proxy-Authorization", "Proxy-Connection", "Accept-Encoding",
 	} {
 		for _, n := range []string{name, strings.ToLower(name), strings.ToUpper(name)} {
 			rejected(t, "{"+n+": s3cret}", n)
