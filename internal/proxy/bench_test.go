@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alessiogilardi/gollm/internal/config"
 	"github.com/alessiogilardi/gollm/internal/metrics"
@@ -42,7 +43,7 @@ func BenchmarkParseRequest(b *testing.B) {
 			for b.Loop() {
 				reader.Reset(body)
 				r.Body = io.NopCloser(reader)
-				if _, ok := parseRequest(w, r, 1<<20); !ok {
+				if _, ok := parseRequest(w, r, 1<<20, 30*time.Second); !ok {
 					b.Fatal(w.Body.String())
 				}
 			}
@@ -56,7 +57,7 @@ func BenchmarkBuildBody(b *testing.B) {
 			body := benchBody(p.size)
 			r := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(body))
 			w := httptest.NewRecorder()
-			req, ok := parseRequest(w, r, 1<<20)
+			req, ok := parseRequest(w, r, 1<<20, 30*time.Second)
 			if !ok {
 				b.Fatal(w.Body.String())
 			}

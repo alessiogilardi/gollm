@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -939,4 +940,106 @@ func TestLimitLoweredByReload(t *testing.T) {
 		}
 	}
 	startStream(t, ts.URL, "")
+}
+
+// stalledUpload sends the headers of a chat request and half its body, then
+// stops. It returns the response, read whole, and how long it took.
+func stalledUpload(t *testing.T, base, key string) (*http.Response, string, net.Conn, time.Duration) {
+	t.Helper()
+	const body = `{"model":"fast","messages":[]}`
+	conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	auth := ""
+	if key != "" {
+		auth = "Authorization: Bearer " + key + "\r\n"
+	}
+	started := time.Now()
+	fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		auth, len(body), body[:len(body)/2])
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	res, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("no response: %v", err)
+	}
+	out, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, string(out), &bufferedConn{conn, br}, time.Since(started)
+}
+
+// bufferedConn reads through the reader that read the response.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(b []byte) (int, error) { return c.r.Read(b) }
+
+// wantClosedWithin checks that the gateway closes conn within d.
+func wantClosedWithin(t *testing.T, conn net.Conn, d time.Duration) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(d))
+	if n, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("connection still open after %v: %d %v", d, n, err)
+	}
+}
+
+func TestSlowBodyReleasesSlot(t *testing.T) {
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "fast", "server: {max_concurrent: 1, body_timeout: 100ms}"))
+	res, body, conn, d := stalledUpload(t, ts.URL, "")
+	var e struct{ Error struct{ Type, Code string } }
+	if err := json.Unmarshal([]byte(body), &e); err != nil || res.StatusCode != 408 || e.Error.Code != "body_timeout" {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if d > time.Second {
+		t.Errorf("answered after %v", d)
+	}
+	wantClosedWithin(t, conn, 2*time.Second)
+	waitAdmitted(t, ts.URL, 0)
+	if res, out := chat(t, ts.URL, "", `{"model":"fast"}`); res.StatusCode != 200 {
+		t.Errorf("next request: %d %s", res.StatusCode, out)
+	}
+	_, out := get(t, ts.URL+"/stats", "")
+	var st statsView
+	if err := json.Unmarshal([]byte(out), &st); err != nil || len(st.Requests) != 2 {
+		t.Fatalf("stats: %v %s", err, out)
+	}
+	// Most recent first.
+	if r := st.Requests[1]; r.Outcome != "rejected" || r.Status != 408 || r.Reason != "body_timeout" {
+		t.Errorf("request = %+v", r)
+	}
+}
+
+// A refusal that comes before the body is read reaches a client still
+// uploading at once, not after its upload or body_timeout; the connection is
+// then closed within body_timeout.
+func TestEarlyRefusalsDoNotWaitForBody(t *testing.T) {
+	up, _, _ := heldUpstream(t)
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	t.Setenv("TEST_GATEWAY_KEY", "gateway-secret")
+	_, ts, _ := setup(t, yamlFor(up.URL, "fast",
+		"server: {api_key_env: TEST_GATEWAY_KEY, max_concurrent: 1, body_timeout: 1500ms}"))
+
+	res, body, conn, d := stalledUpload(t, ts.URL, "wrong")
+	if res.StatusCode != 401 || !strings.Contains(body, "invalid_api_key") {
+		t.Errorf("want 401: %d %s", res.StatusCode, body)
+	}
+	if d > 500*time.Millisecond {
+		t.Errorf("401 after %v", d)
+	}
+	wantClosedWithin(t, conn, 3*time.Second)
+
+	startStream(t, ts.URL, "gateway-secret")
+	res, body, conn, d = stalledUpload(t, ts.URL, "gateway-secret")
+	wantBusy(t, res, body)
+	if d > 500*time.Millisecond {
+		t.Errorf("503 after %v", d)
+	}
+	wantClosedWithin(t, conn, 3*time.Second)
 }

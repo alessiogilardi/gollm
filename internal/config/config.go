@@ -38,6 +38,9 @@ type Server struct {
 	MaxBodyBytes int64  `yaml:"max_body_bytes"`
 	// MaxConcurrent caps the chat requests admitted at once. 0: no limit.
 	MaxConcurrent int `yaml:"max_concurrent"`
+	// BodyTimeout bounds the time to receive a request body, from when the
+	// request is admitted.
+	BodyTimeout time.Duration `yaml:"body_timeout"`
 }
 
 // Timeouts bound each phase of the wait for a provider, never the whole
@@ -96,7 +99,7 @@ func Parse(data []byte) (*Config, error) {
 	// Defaults are set before decoding, so that only the keys present in the
 	// file overwrite them and an explicit 0 stays distinguishable.
 	c := &Config{
-		Server:   Server{MaxBodyBytes: 10 << 20},
+		Server:   Server{MaxBodyBytes: 10 << 20, BodyTimeout: 30 * time.Second},
 		Timeouts: Timeouts{StreamHeader: 30 * time.Second, Header: 120 * time.Second, FirstData: 30 * time.Second},
 		Cooldown: Cooldown{RateLimit: time.Minute, Error: 15 * time.Second},
 	}
@@ -117,6 +120,9 @@ func (c *Config) validate() error {
 	}
 	if c.Server.MaxConcurrent < 0 {
 		return errors.New("server.max_concurrent cannot be negative")
+	}
+	if c.Server.BodyTimeout <= 0 {
+		return errors.New("server.body_timeout must be positive")
 	}
 	if c.Timeouts.Header <= 0 || c.Timeouts.StreamHeader <= 0 || c.Timeouts.FirstData <= 0 {
 		return errors.New("every timeout must be positive")

@@ -1588,7 +1588,7 @@ func TestParseWithoutContentLength(t *testing.T) {
 		r := httptest.NewRequest("POST", "/", strings.NewReader(body))
 		r.ContentLength = length
 		w := httptest.NewRecorder()
-		got, ok := parseRequest(w, r, limit)
+		got, ok := parseRequest(w, r, limit, 30*time.Second)
 		return got, w, ok
 	}
 	if got, w, ok := parse(big, -1, 1<<20); !ok || got.model != "x" {
@@ -1673,5 +1673,119 @@ func TestUnicodeAndEscapesPreserved(t *testing.T) {
 	want["model"] = "real0"
 	if got := u.body.Load().(map[string]any); !reflect.DeepEqual(got, want) {
 		t.Errorf("sent = %v\nwant %v", got, want)
+	}
+}
+
+// A name that is no configured alias is bounded: it would otherwise reach the
+// router and the per-target counters as it came.
+func TestModelTooLong(t *testing.T) {
+	g := start(t, "", true, fake(t, status(200, okBody)))
+	long := strings.Repeat("a", maxModelName+1)
+	res, body := g.post(t, `{"model":"`+long+`"}`)
+	var e struct{ Error struct{ Type, Code string } }
+	if err := json.Unmarshal([]byte(body), &e); err != nil || res.StatusCode != 400 ||
+		e.Error.Type != "invalid_request_error" || e.Error.Code != "model_too_long" {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if strings.Contains(body, long) {
+		t.Error("the error must not echo the name")
+	}
+	if targets := g.reg.Snapshot().Targets; len(targets) != 0 {
+		t.Errorf("targets = %+v", targets)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 400 || rec.Reason != "model_too_long" ||
+		len(rec.Attempts) != 0 || rec.Alias != "" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+// A passthrough name of exactly maxModelName bytes is still forwarded.
+func TestModelAtLimitIsForwarded(t *testing.T) {
+	u := fake(t, status(200, okBody))
+	g := start(t, "", true, u)
+	model := "p0/" + strings.Repeat("m", maxModelName-len("p0/"))
+	if res, body := g.post(t, `{"model":"`+model+`"}`); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if got := u.body.Load().(map[string]any)["model"]; got != model[len("p0/"):] {
+		t.Errorf("upstream model = %v", got)
+	}
+}
+
+// The limit is for names from clients: a configured alias may be longer.
+func TestLongConfiguredAliasStillWorks(t *testing.T) {
+	alias := strings.Repeat("l", 300)
+	g := start(t, "  "+alias+":\n    targets: [{provider: p0, model: real0}]\n", true, fake(t, status(200, okBody)))
+	if res, body := g.post(t, `{"model":"`+alias+`"}`); res.StatusCode != 200 || body != okBody {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if rec := g.request(t); rec.Outcome != metrics.OutcomeSuccess || rec.Alias != alias {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+// stall sends the headers of a request and part of its body, then waits.
+func stall(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		len(req), req[:10])
+	return conn
+}
+
+// A body that does not arrive within body_timeout is refused with 408, and
+// the gateway refused it: the client did not leave.
+func TestBodyTimeout(t *testing.T) {
+	u := fake(t, status(200, okBody))
+	g := start(t, "server: {body_timeout: 100ms}\n", true, u)
+	conn := stall(t, g.Listener.Addr().String())
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	started := time.Now()
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	if d := time.Since(started); d > time.Second {
+		t.Errorf("answered after %v", d)
+	}
+	var e struct{ Error struct{ Type, Code string } }
+	if err := json.Unmarshal(body, &e); err != nil || res.StatusCode != 408 || e.Error.Code != "body_timeout" {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if !res.Close {
+		t.Error("the connection must be closed: the rest of the body is still on the wire")
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 408 || rec.Reason != "body_timeout" || len(rec.Attempts) != 0 {
+		t.Errorf("request = %+v", rec)
+	}
+	if u.calls.Load() != 0 {
+		t.Error("the upstream must not be called")
+	}
+}
+
+// The body deadline ends with the body: a long wait for the provider, or a
+// long stream, is not cut by it.
+func TestBodyDeadlineClearedAfterRead(t *testing.T) {
+	slowStream := sse(func(w io.Writer, flush func(), r *http.Request) {
+		for i := range 3 {
+			time.Sleep(100 * time.Millisecond)
+			fmt.Fprintf(w, "data: %d\n\n", i)
+			flush()
+		}
+	})
+	g := start(t, "server: {body_timeout: 50ms}\n", true, fake(t, slowStream))
+	res, body := g.post(t, streamReq)
+	if res.StatusCode != 200 || body != "data: 0\n\ndata: 1\n\ndata: 2\n\n" {
+		t.Fatalf("%d %q", res.StatusCode, body)
+	}
+	if rec := g.request(t); rec.Outcome != metrics.OutcomeSuccess {
+		t.Errorf("request = %+v", rec)
 	}
 }

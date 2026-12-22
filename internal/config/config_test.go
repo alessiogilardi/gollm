@@ -46,12 +46,16 @@ func TestParseAppliesDefaults(t *testing.T) {
 	if c.Server.MaxConcurrent != 0 {
 		t.Errorf("max concurrent = %d, want no limit", c.Server.MaxConcurrent)
 	}
+	if c.Server.BodyTimeout != 30*time.Second {
+		t.Errorf("body timeout = %v", c.Server.BodyTimeout)
+	}
 }
 
 func TestParseOverridesDefaults(t *testing.T) {
 	c, err := Parse([]byte(minimal + `
 timeouts: {stream_header: 5s, first_data: 5s, idle: 1m}
 cooldown: {error: 0s}
+server: {body_timeout: 5s}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +68,9 @@ cooldown: {error: 0s}
 	}
 	if c.Cooldown.Error != 0 || c.Cooldown.RateLimit != time.Minute {
 		t.Errorf("cooldown = %+v", c.Cooldown)
+	}
+	if c.Server.BodyTimeout != 5*time.Second {
+		t.Errorf("body timeout = %v", c.Server.BodyTimeout)
 	}
 }
 
@@ -79,6 +86,8 @@ func TestParseRejectsInvalidConfig(t *testing.T) {
 		"zero timeout":            {minimal + "timeouts: {stream_header: 0s}\n", "timeout"},
 		"zero first data":         {minimal + "timeouts: {first_data: 0s}\n", "timeout"},
 		"negative max concurrent": {minimal + "server: {max_concurrent: -1}\n", "max_concurrent cannot be negative"},
+		"zero body timeout":       {minimal + "server: {body_timeout: 0s}\n", "body_timeout must be positive"},
+		"negative body timeout":   {minimal + "server: {body_timeout: -1s}\n", "body_timeout must be positive"},
 		"negative idle":           {minimal + "timeouts: {idle: -1s}\n", "idle"},
 		"empty file":              {"", "empty"},
 	}

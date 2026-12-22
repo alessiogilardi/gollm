@@ -72,11 +72,15 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 	if rec == nil {
 		rec = &metrics.Request{} // not recorded anywhere
 	}
-	req, ok := parseRequest(w, r, cfg.Server.MaxBodyBytes)
+	req, ok := parseRequest(w, r, cfg.Server.MaxBodyBytes, cfg.Server.BodyTimeout)
 	if !ok {
 		return
 	}
 	rec.Stream = req.stream
+	if _, alias := cfg.Aliases[req.model]; !alias && len(req.model) > maxModelName {
+		reject(w, rec, rejection{http.StatusBadRequest, "model_too_long", "model name too long"})
+		return
+	}
 	plan, err := p.router.Plan(cfg, req.model)
 	if err != nil {
 		reject(w, rec, rejection{http.StatusNotFound, "model_not_found", err.Error()})
@@ -172,17 +176,44 @@ func reject(w http.ResponseWriter, rec *metrics.Request, bad rejection) {
 	WriteError(w, bad.status, "invalid_request_error", bad.code, bad.message)
 }
 
-// parseRequest reads the body. On a bad one it answers, notes the refusal in
-// the request carried by the context and returns false. A client that left
-// during the upload is no bad request: it is noted as canceled. It still gets
-// the refusal, since one that only closed its write side can read it, and an
+// maxModelName bounds a model name that is no configured alias, before it
+// reaches the router and the per-target counters.
+const maxModelName = 256
+
+// parseRequest reads the body within timeout. On a bad one it answers, notes
+// the refusal in the request carried by the context and returns false. A body
+// that does not arrive in time is refused with 408. A client that left during
+// the upload is no bad request: it is noted as canceled. It still gets the
+// refusal, since one that only closed its write side can read it, and an
 // empty handler would answer 200.
-func parseRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, bool) {
+func parseRequest(w http.ResponseWriter, r *http.Request, limit int64, timeout time.Duration) (request, bool) {
+	// Where the writer has no deadlines, as httptest.ResponseRecorder, the
+	// body is read without one.
+	rc := http.NewResponseController(w)
+	deadline := rc.SetReadDeadline(time.Now().Add(timeout)) == nil
 	req, bad := decodeRequest(w, r, limit)
 	if bad == nil {
+		if deadline {
+			// A deadline left behind would hit the read with which
+			// net/http watches for the client leaving, and cancel the
+			// request in the middle of the answer. net/http clears it
+			// too when that read starts at the end of the body; this
+			// does not rely on it.
+			_ = rc.SetReadDeadline(time.Time{})
+		}
 		return req, true
 	}
+	// After a refusal the deadline stays: it also bounds the reading of what
+	// is left of the body once the handler returns.
 	rec := metrics.RequestFrom(r.Context())
+	if bad.code == "body_timeout" {
+		// Checked first: the expired read also cancels the request context.
+		// The rest of the body is still on the wire, so the connection
+		// cannot carry another request.
+		w.Header().Set("Connection", "close")
+		reject(w, rec, *bad)
+		return req, false
+	}
 	if bad.code == "bad_body" && r.Context().Err() != nil {
 		WriteError(w, bad.status, "invalid_request_error", bad.code, bad.message)
 		if rec != nil {
@@ -237,6 +268,9 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, limit int64) (request
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			return req, &rejection{http.StatusRequestEntityTooLarge, "body_too_large", "request body too large"}
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return req, &rejection{http.StatusRequestTimeout, "body_timeout", "request body not received in time"}
 		}
 		return req, &rejection{http.StatusBadRequest, "bad_body", "cannot read the request body"}
 	}

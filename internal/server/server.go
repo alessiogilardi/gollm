@@ -102,6 +102,7 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *config.Conf
 			// Constant time, so the key cannot be guessed by timing.
 			if !ok || subtle.ConstantTimeCompare([]byte(key), []byte(os.Getenv(env))) != 1 {
 				const code = "invalid_api_key"
+				skipBody(w, r, cfg)
 				if rec := metrics.RequestFrom(r.Context()); rec != nil {
 					rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, http.StatusUnauthorized, code
 				}
@@ -111,6 +112,21 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *config.Conf
 		}
 		next(w, r, cfg)
 	}
+}
+
+// skipBody readies the refusal of a request whose body is not read, so that a
+// client still uploading gets it at once. After the handler net/http reads
+// what is left of an unread body, up to 256 KiB, before it sends the answer;
+// it does not when the answer closes the connection, and then reads it only
+// after sending. The read deadline bounds that read, so a client that stalls
+// keeps the connection for body_timeout at most. A client that sends the whole
+// body before reading the answer can still read it, since the body is read.
+func skipBody(w http.ResponseWriter, r *http.Request, cfg *config.Config) {
+	if r.ContentLength == 0 {
+		return
+	}
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cfg.Server.BodyTimeout))
 }
 
 // admit takes a slot, unless cfg has a limit and every slot is taken. The limit
@@ -142,6 +158,7 @@ func (s *Server) admitting(next func(http.ResponseWriter, *http.Request, *config
 			if rec := metrics.RequestFrom(r.Context()); rec != nil {
 				rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, http.StatusServiceUnavailable, code
 			}
+			skipBody(w, r, cfg)
 			w.Header().Set("Retry-After", "1")
 			proxy.WriteError(w, http.StatusServiceUnavailable, "server_error", code, "gateway is busy, retry later")
 			return
