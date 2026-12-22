@@ -73,6 +73,7 @@ type Snapshot struct {
 	Service         Service   `json:"service"`
 	Requests        []Request `json:"requests"`
 	EvictedRequests int64     `json:"evicted_requests"`
+	Clients         []Client  `json:"clients"`
 }
 
 type key struct{ provider, model string }
@@ -123,6 +124,7 @@ type Registry struct {
 	durations  ring[time.Duration]
 	firstBytes ring[time.Duration]
 	aliases    map[string]*aliasCounters
+	clients    map[string]*Client
 }
 
 // New returns an empty Registry.
@@ -132,6 +134,7 @@ func New() *Registry {
 		outcomes: map[Outcome]int64{},
 		coverage: map[string]Coverage{"json": {}, "sse": {}},
 		aliases:  map[string]*aliasCounters{},
+		clients:  map[string]*Client{},
 	}
 }
 
@@ -194,6 +197,7 @@ func (r *Registry) Snapshot() Snapshot {
 		Service:         r.service(),
 		Requests:        r.recentRequests(),
 		EvictedRequests: r.evicted,
+		Clients:         r.clientList(),
 	}
 }
 

@@ -198,6 +198,7 @@ type statsView struct {
 		Outcome     string            `json:"outcome"`
 		Status      int               `json:"status"`
 		Reason      string            `json:"reason"`
+		Client      string            `json:"client"`
 		FirstByteMS *int64            `json:"first_byte_ms"`
 		Attempts    []json.RawMessage `json:"attempts"`
 	} `json:"requests"`
@@ -694,7 +695,7 @@ func TestDashboardSections(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("status = %d, want 200", status)
 	}
-	for _, id := range []string{`id="service"`, `id="requests"`} {
+	for _, id := range []string{`id="service"`, `id="requests"`, `id="clients"`, "Applicazioni"} {
 		if !strings.Contains(page, id) {
 			t.Errorf("page does not contain %s", id)
 		}
@@ -1094,5 +1095,147 @@ aliases:
 		if row == nil || row["cooldown_active"] != false || row["cooldown_until"] != nil {
 			t.Errorf("%s = %v, want no active cooldown", model, row)
 		}
+	}
+}
+
+const clientsConfig = "server: {api_key_env: TEST_GATEWAY_KEY, clients: {app1: TEST_CLIENT_KEY1, app2: TEST_CLIENT_KEY2}}"
+
+func setClientKeys(t *testing.T, gateway, key1, key2 string) {
+	t.Helper()
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	t.Setenv("TEST_GATEWAY_KEY", gateway)
+	t.Setenv("TEST_CLIENT_KEY1", key1)
+	t.Setenv("TEST_CLIENT_KEY2", key2)
+}
+
+func TestDuplicateSecretsRejected(t *testing.T) {
+	cases := []struct {
+		name, gateway, key1, key2 string
+		vars                      []string
+	}{
+		{"two clients", "gw-secret", "dup-secret", "dup-secret", []string{"TEST_CLIENT_KEY1", "TEST_CLIENT_KEY2"}},
+		{"client and gateway", "dup-secret", "dup-secret", "other-secret", []string{"TEST_CLIENT_KEY1", "TEST_GATEWAY_KEY"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wantErr := func(err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				for _, v := range c.vars {
+					if !strings.Contains(err.Error(), v) {
+						t.Errorf("error %q does not name %s", err, v)
+					}
+				}
+				if strings.Contains(err.Error(), "secret") {
+					t.Errorf("error %q shows a value", err)
+				}
+			}
+			setClientKeys(t, c.gateway, c.key1, c.key2)
+			path := filepath.Join(t.TempDir(), "c.yaml")
+			writeConfig(t, path, yamlFor("http://up.test", "fast", clientsConfig))
+			_, err := New(path)
+			wantErr(err)
+
+			// A reload into the same state fails and keeps the previous config.
+			writeConfig(t, path, yamlFor("http://up.test", "old", "server: {api_key_env: TEST_GATEWAY_KEY}"))
+			s, err := New(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeConfig(t, path, yamlFor("http://up.test", "new", clientsConfig))
+			wantErr(s.Reload())
+			if _, ok := s.Config().Aliases["old"]; !ok || len(s.Config().Server.Clients) != 0 {
+				t.Errorf("a failed reload changed the config: %+v", s.Config())
+			}
+		})
+	}
+}
+
+func TestEmptyClientKeyFails(t *testing.T) {
+	setClientKeys(t, "gw-secret", "", "two-secret")
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	writeConfig(t, path, yamlFor("http://up.test", "fast", clientsConfig))
+	if _, err := New(path); err == nil || !strings.Contains(err.Error(), "TEST_CLIENT_KEY1") {
+		t.Fatalf("err = %v, want one naming TEST_CLIENT_KEY1", err)
+	}
+}
+
+func TestClientNames(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "x", clientsConfig))
+
+	cases := []struct {
+		key, client string
+		status      int
+	}{
+		{"one-secret", "app1", 200},
+		{"two-secret", "app2", 200},
+		{"gw-secret", "", 200},
+		{"unknown-secret", "", 401},
+		{"", "", 401},
+	}
+	for i, c := range cases {
+		res, body := chat(t, ts.URL, c.key, `{"model":"x"}`)
+		if res.StatusCode != c.status {
+			t.Errorf("key %q: %d %s", c.key, res.StatusCode, body)
+		}
+		if r := readStats(t, ts.URL, i+1).Requests[0]; r.Client != c.client {
+			t.Errorf("key %q: client %q, want %q", c.key, r.Client, c.client)
+		}
+	}
+	// Client keys also list the models.
+	if code, _ := get(t, ts.URL+"/v1/models", "one-secret"); code != 200 {
+		t.Errorf("models with a client key: %d", code)
+	}
+	if _, body := get(t, ts.URL+"/stats", ""); strings.Contains(body, "secret") {
+		t.Errorf("stats shows a key: %s", body)
+	}
+}
+
+func TestClientNamesWithoutKeys(t *testing.T) {
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "x", ""))
+	if res, _ := chat(t, ts.URL, "anything", `{"model":"x"}`); res.StatusCode != 200 {
+		t.Fatalf("open access: %d", res.StatusCode)
+	}
+	if r := readStats(t, ts.URL, 1).Requests[0]; r.Client != "" {
+		t.Errorf("client = %q", r.Client)
+	}
+}
+
+func TestClientsInStats(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "x", clientsConfig))
+	chat(t, ts.URL, "one-secret", `{"model":"x"}`)
+	chat(t, ts.URL, "one-secret", `{"model":"nope"}`)
+	chat(t, ts.URL, "gw-secret", `{"model":"x"}`)
+	readStats(t, ts.URL, 3)
+
+	_, body := get(t, ts.URL+"/stats", "")
+	var st struct {
+		Clients []struct {
+			Name             string           `json:"name"`
+			Requests         int64            `json:"requests"`
+			Outcomes         map[string]int64 `json:"outcomes"`
+			PromptTokens     int64            `json:"prompt_tokens"`
+			CompletionTokens int64            `json:"completion_tokens"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal([]byte(body), &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Clients) != 2 {
+		t.Fatalf("clients = %+v", st.Clients)
+	}
+	def, app := st.Clients[0], st.Clients[1]
+	if def.Name != "_default" || def.Requests != 1 || def.Outcomes["success"] != 1 ||
+		def.PromptTokens != 1 || def.CompletionTokens != 1 {
+		t.Errorf("_default = %+v", def)
+	}
+	if app.Name != "app1" || app.Requests != 2 || app.Outcomes["success"] != 1 ||
+		app.Outcomes["rejected"] != 1 || app.PromptTokens != 1 || app.CompletionTokens != 1 {
+		t.Errorf("app1 = %+v", app)
 	}
 }

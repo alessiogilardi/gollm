@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"maps"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -49,6 +51,59 @@ func (r *Registry) alias(name string) *aliasCounters {
 	c := &aliasCounters{outcomes: map[Outcome]int64{}}
 	r.aliases[name] = c
 	return c
+}
+
+// Client rows: the requests without a client name (the gateway key, or no key
+// configured) and the bound on the named rows. Beyond it, names are counted as
+// overflow.
+const (
+	clientDefault = "_default"
+	maxClients    = 50
+)
+
+// Client is the aggregate of the logical requests of one client.
+type Client struct {
+	Name             string            `json:"name"`
+	Requests         int64             `json:"requests"`
+	Outcomes         map[Outcome]int64 `json:"outcomes"`
+	PromptTokens     int64             `json:"prompt_tokens"`
+	CompletionTokens int64             `json:"completion_tokens"`
+}
+
+// client must be called with the lock held.
+func (r *Registry) client(name string) *Client {
+	if name == "" {
+		name = clientDefault
+	}
+	if c, ok := r.clients[name]; ok {
+		return c
+	}
+	// The default and overflow rows do not take one of the named slots.
+	named := len(r.clients)
+	for _, reserved := range []string{clientDefault, Overflow} {
+		if _, ok := r.clients[reserved]; ok {
+			named--
+		}
+	}
+	if named >= maxClients && name != clientDefault && name != Overflow {
+		return r.client(Overflow)
+	}
+	c := &Client{Name: name, Outcomes: map[Outcome]int64{}}
+	r.clients[name] = c
+	return c
+}
+
+// clientList returns copies of the client rows sorted by name. It must be
+// called with the lock held.
+func (r *Registry) clientList() []Client {
+	out := make([]Client, 0, len(r.clients))
+	for _, c := range r.clients {
+		cp := *c
+		cp.Outcomes = maps.Clone(c.Outcomes)
+		out = append(out, cp)
+	}
+	slices.SortFunc(out, func(a, b Client) int { return strings.Compare(a.Name, b.Name) })
+	return out
 }
 
 // Request is one logical client request and its upstream attempts. It never
@@ -133,6 +188,11 @@ func (r *Registry) Finish(req *Request, now time.Time) {
 	r.inflight--
 	r.outcomes[req.Outcome]++
 	r.alias(req.Alias).outcomes[req.Outcome]++
+	c := r.client(req.Client)
+	c.Requests++
+	c.Outcomes[req.Outcome]++
+	c.PromptTokens += req.PromptTokens
+	c.CompletionTokens += req.CompletionTokens
 	r.durations.add(req.Duration, windowSize)
 	if req.FirstByte > 0 {
 		r.firstBytes.add(req.FirstByte, windowSize)

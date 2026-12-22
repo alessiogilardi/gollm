@@ -2,6 +2,8 @@ package metrics
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"regexp"
 	"testing"
 	"time"
@@ -150,5 +152,56 @@ func TestRequestContext(t *testing.T) {
 	req := &Request{ID: "x"}
 	if got := RequestFrom(WithRequest(context.Background(), req)); got != req {
 		t.Errorf("request = %+v", got)
+	}
+}
+
+func TestClientsAggregate(t *testing.T) {
+	r := New()
+	finish := func(client string, o Outcome, prompt, completion int64) {
+		req := r.Begin(time.Now())
+		req.Client, req.Outcome = client, o
+		req.PromptTokens, req.CompletionTokens = prompt, completion
+		r.Finish(req, time.Now())
+	}
+	finish("app1", OutcomeSuccess, 3, 4)
+	finish("app1", OutcomeSuccess, 1, 1)
+	finish("app1", OutcomeTimeout, 0, 0)
+	finish("", OutcomeRejected, 0, 0)
+
+	got := r.Snapshot().Clients
+	want := []Client{
+		{Name: "_default", Requests: 1, Outcomes: map[Outcome]int64{OutcomeRejected: 1}},
+		{Name: "app1", Requests: 3, Outcomes: map[Outcome]int64{OutcomeSuccess: 2, OutcomeTimeout: 1},
+			PromptTokens: 4, CompletionTokens: 5},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("clients = %+v, want %+v", got, want)
+	}
+	// The snapshot is a copy.
+	got[1].Outcomes[OutcomeSuccess] = 99
+	if r.Snapshot().Clients[1].Outcomes[OutcomeSuccess] != 2 {
+		t.Error("the snapshot shares the outcome map")
+	}
+}
+
+func TestClientCardinality(t *testing.T) {
+	r := New()
+	for i := range maxClients + 10 {
+		req := r.Begin(time.Now())
+		req.Client, req.Outcome = fmt.Sprint("c", i), OutcomeSuccess
+		r.Finish(req, time.Now())
+	}
+	// The default client still has its own row once the bound is reached.
+	req := r.Begin(time.Now())
+	req.Outcome = OutcomeSuccess
+	r.Finish(req, time.Now())
+
+	clients := r.Snapshot().Clients
+	names := map[string]int64{}
+	for _, c := range clients {
+		names[c.Name] = c.Requests
+	}
+	if len(clients) != maxClients+2 || names[Overflow] != 10 || names["_default"] != 1 {
+		t.Errorf("%d clients, %s = %d, _default = %d", len(clients), Overflow, names[Overflow], names["_default"])
 	}
 }

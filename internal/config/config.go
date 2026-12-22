@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"slices"
@@ -55,7 +56,13 @@ type Server struct {
 	BodyTimeout time.Duration `yaml:"body_timeout"`
 	// Passthrough allows direct "provider/model" names. nil: allowed.
 	Passthrough *bool `yaml:"passthrough"`
+	// Clients maps a client name to the variable holding that client's key.
+	// Its requests carry the name. The gateway key, if any, stays valid.
+	Clients map[string]string `yaml:"clients"`
 }
+
+// KeysRequired says whether the API needs a key: the gateway's or a client's.
+func (s Server) KeysRequired() bool { return s.APIKeyEnv != "" || len(s.Clients) > 0 }
 
 // PassthroughEnabled says whether direct "provider/model" names are allowed.
 func (s Server) PassthroughEnabled() bool { return s.Passthrough == nil || *s.Passthrough }
@@ -101,6 +108,31 @@ func (t Timeouts) validate() error {
 	}
 	if t.Idle < 0 {
 		return errors.New("timeouts.idle cannot be negative")
+	}
+	return nil
+}
+
+// validateClients checks the client names and that every client has a
+// variable of its own.
+func (s Server) validateClients() error {
+	names := slices.Sorted(maps.Keys(s.Clients))
+	owner := map[string]string{} // variable -> first client using it
+	for _, name := range names {
+		// '_' starts the names of the reserved rows, such as _default and _other.
+		if name == "" || strings.Contains(name, "/") || strings.HasPrefix(name, "_") {
+			return fmt.Errorf("server.clients: client %q: name must be non-empty, without '/' and not start with '_'", name)
+		}
+		env := s.Clients[name]
+		if env == "" {
+			return fmt.Errorf("server.clients: client %q: api_key_env must name a variable", name)
+		}
+		if env == s.APIKeyEnv {
+			return fmt.Errorf("server.clients: client %s uses server.api_key_env %s", name, env)
+		}
+		if other, ok := owner[env]; ok {
+			return fmt.Errorf("server.clients: clients %s and %s use the same variable %s", other, name, env)
+		}
+		owner[env] = name
 	}
 	return nil
 }
@@ -199,6 +231,9 @@ func (c *Config) validate() error {
 	}
 	if c.Server.BodyTimeout <= 0 {
 		return errors.New("server.body_timeout must be positive")
+	}
+	if err := c.Server.validateClients(); err != nil {
+		return err
 	}
 	if err := c.Timeouts.validate(); err != nil {
 		return err

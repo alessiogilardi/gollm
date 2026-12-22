@@ -23,6 +23,8 @@
 <p id="status">caricamento…</p>
 <h2>Servizio</h2>
 <div class="scroll"><table id="service"></table></div>
+<h2>Applicazioni</h2>
+<div class="scroll"><table id="clients"></table></div>
 <h2>Provider</h2>
 <p id="providers"></p>
 <h2>Modelli</h2>
@@ -85,6 +87,17 @@ function serviceRows(v, uptime) {
   ].map(cells => ({ cells }));
 }
 
+// _default holds the requests with the gateway key or with no key at all.
+const clientNames = { _default: "predefinita", _other: "altre" };
+
+function clientRows(clients) {
+  return (clients || []).map(c => ({ cells: [
+    clientNames[c.name] || c.name, c.requests,
+    Object.entries(outcomes).filter(([k]) => c.outcomes[k]).map(([k, name]) => name + " " + c.outcomes[k]).join(", "),
+    c.prompt_tokens, c.completion_tokens,
+  ] }));
+}
+
 function attemptLine(a) {
   const tokens = (a.prompt_known ? a.prompt_tokens : "n.d.") + " / " + (a.completion_known ? a.completion_tokens : "n.d.");
   const line = document.createElement("div");
@@ -135,6 +148,7 @@ async function refresh() {
     const s = await (await fetch("stats")).json();
     $("status").textContent = "aggiornato alle " + time(Date.now());
     table("service", ["dato", "valore"], serviceRows(s.service, s.uptime_seconds));
+    table("clients", ["applicazione", "richieste", "esiti", "token in", "token out"], clientRows(s.clients));
     $("providers").textContent = s.providers
       .map(p => p.name + (p.key_set ? "" : " (chiave mancante)")).join(", ");
     table("targets",

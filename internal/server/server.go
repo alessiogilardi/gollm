@@ -60,10 +60,35 @@ func (s *Server) Reload() error {
 	if err != nil {
 		return err
 	}
-	if env := c.Server.APIKeyEnv; env != "" && os.Getenv(env) == "" {
-		return fmt.Errorf("server.api_key_env: environment variable %s is not set", env)
+	if err := checkKeys(c.Server); err != nil {
+		return err
 	}
 	s.cfg.Store(c)
+	return nil
+}
+
+// checkKeys verifies that every key variable is set and that no two hold the
+// same key, since a key must name one client only. Errors name the variables,
+// never their values.
+func checkKeys(srv config.Server) error {
+	if env := srv.APIKeyEnv; env != "" && os.Getenv(env) == "" {
+		return fmt.Errorf("server.api_key_env: environment variable %s is not set", env)
+	}
+	owner := map[string]string{} // key -> variable
+	if env := srv.APIKeyEnv; env != "" {
+		owner[os.Getenv(env)] = env
+	}
+	for _, name := range slices.Sorted(maps.Keys(srv.Clients)) {
+		env := srv.Clients[name]
+		key := os.Getenv(env)
+		if key == "" {
+			return fmt.Errorf("server.clients: client %s: environment variable %s is not set", name, env)
+		}
+		if other, ok := owner[key]; ok {
+			return fmt.Errorf("server.clients: variables %s and %s hold the same key", other, env)
+		}
+		owner[key] = env
+	}
 	return nil
 }
 
@@ -94,26 +119,51 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// auth checks the gateway key, if one is configured, and passes on the
-// configuration snapshot, so one request never sees two different ones.
+// auth checks the key, if any is configured, notes the client it names in
+// the request and passes on the configuration snapshot, so one request never
+// sees two different ones.
 func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *config.Config)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cfg := s.Config()
-		if env := cfg.Server.APIKeyEnv; env != "" {
+		if cfg.Server.KeysRequired() {
 			key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			// Constant time, so the key cannot be guessed by timing.
-			if !ok || subtle.ConstantTimeCompare([]byte(key), []byte(os.Getenv(env))) != 1 {
+			name, valid := s.clientFor(key, cfg)
+			rec := metrics.RequestFrom(r.Context())
+			if !ok || !valid {
 				const code = "invalid_api_key"
 				skipBody(w, r, cfg)
-				if rec := metrics.RequestFrom(r.Context()); rec != nil {
+				if rec != nil {
 					rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, http.StatusUnauthorized, code
 				}
 				proxy.WriteError(w, http.StatusUnauthorized, "authentication_error", code, "invalid gateway key")
 				return
 			}
+			if rec != nil {
+				rec.Client = name
+			}
 		}
 		next(w, r, cfg)
 	}
+}
+
+// clientFor returns the client whose key is key: an empty name for the
+// gateway key. It compares key with every configured key, in constant time
+// and without stopping at a match, so that timing tells neither a key nor
+// which client holds it. Reload ensures no two variables hold the same key.
+func (s *Server) clientFor(key string, cfg *config.Config) (name string, ok bool) {
+	k := []byte(key)
+	found := 0
+	if env := cfg.Server.APIKeyEnv; env != "" {
+		found |= subtle.ConstantTimeCompare(k, []byte(os.Getenv(env)))
+	}
+	for client, env := range cfg.Server.Clients {
+		match := subtle.ConstantTimeCompare(k, []byte(os.Getenv(env)))
+		found |= match
+		if match == 1 {
+			name = client
+		}
+	}
+	return name, found == 1
 }
 
 // skipBody readies the refusal of a request whose body is not read, so that a

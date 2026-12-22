@@ -138,6 +138,12 @@ func TestParseRejectsInvalidConfig(t *testing.T) {
 		"provider unknown field":  {withTimeouts("{headr: 1s}"), "headr"},
 		"empty file":              {"", "empty"},
 		"bad unsupported":         {strings.Replace(minimal, "model: some-model}", "model: some-model, unsupported: [audio]}", 1), `unknown unsupported capability "audio"`},
+		"empty client name":       {minimal + "server: {clients: {'': K1}}\n", "name must be non-empty"},
+		"slash in client name":    {minimal + "server: {clients: {a/b: K1}}\n", `client "a/b"`},
+		"reserved client name":    {minimal + "server: {clients: {_default: K1}}\n", `client "_default"`},
+		"client without variable": {minimal + "server: {clients: {a: ''}}\n", `client "a": api_key_env`},
+		"clients share variable":  {minimal + "server: {clients: {a: K, b: K}}\n", "clients a and b use the same variable K"},
+		"client uses gateway var": {minimal + "server: {api_key_env: K, clients: {a: K}}\n", "client a uses server.api_key_env K"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -219,5 +225,26 @@ func TestUnsupportedCapabilities(t *testing.T) {
 	}
 	if got := a.Targets[0]; !got.Lacks(Images) || !got.Lacks(Tools) {
 		t.Errorf("target = %+v", got)
+	}
+}
+
+func TestParseClients(t *testing.T) {
+	c, err := Parse([]byte(minimal + "server: {api_key_env: GW, clients: {app1: K1, app2: K2}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Server.Clients; len(got) != 2 || got["app1"] != "K1" || got["app2"] != "K2" {
+		t.Errorf("clients = %v", got)
+	}
+	if c.Server.KeysRequired() != true {
+		t.Error("clients require a key")
+	}
+	c, err = Parse([]byte(minimal + "server: {clients: {app1: K1}}\n"))
+	if err != nil || !c.Server.KeysRequired() {
+		t.Errorf("clients without api_key_env: %v %v", c, err)
+	}
+	c, err = Parse([]byte(minimal))
+	if err != nil || c.Server.KeysRequired() {
+		t.Errorf("no keys: %v %v", c, err)
 	}
 }
