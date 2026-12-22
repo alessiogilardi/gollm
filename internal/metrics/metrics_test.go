@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -75,9 +76,95 @@ func TestPrometheus(t *testing.T) {
 		`gollm_rate_limited_total{provider="a",model="m\"x\\y"} 1`,
 		`gollm_latency_p95_seconds{provider="a",model="m\"x\\y"} 1.5`,
 		`gollm_tokens_total{provider="a",model="m\"x\\y",type="prompt"} 0`,
+		`# TYPE gollm_client_requests_total counter`,
+		`# TYPE gollm_failovers_total counter`,
+		`# TYPE gollm_inflight_requests gauge`,
+		`gollm_inflight_requests 0`,
 	} {
 		if !strings.Contains(b.String(), want+"\n") {
 			t.Errorf("missing %q in:\n%s", want, b.String())
+		}
+	}
+	for _, name := range []string{"gollm_client_requests_total", "gollm_failovers_total", "gollm_inflight_requests"} {
+		if !strings.Contains(b.String(), "# HELP "+name+" ") {
+			t.Errorf("missing HELP of %s", name)
+		}
+	}
+	if strings.Contains(b.String(), "gollm_usage_coverage_ratio") {
+		t.Errorf("coverage without samples:\n%s", b.String())
+	}
+}
+
+func prometheus(r *Registry) string {
+	var b strings.Builder
+	r.WritePrometheus(&b)
+	return b.String()
+}
+
+func TestPrometheusClientRequests(t *testing.T) {
+	r := New()
+	finish := func(alias string, o Outcome) {
+		req := r.Begin(time.Now())
+		req.Alias, req.Outcome = alias, o
+		r.Finish(req, time.Now())
+	}
+	finish(`b"`, OutcomeTimeout)
+	finish(`b"`, OutcomeSuccess)
+	finish(`b"`, OutcomeSuccess)
+	finish("", OutcomeRejected)
+	r.FailoverStarted("a")
+	r.Begin(time.Now())
+
+	out := prometheus(r)
+	for _, want := range []string{
+		`gollm_client_requests_total{alias="_none",outcome="rejected"} 1
+gollm_client_requests_total{alias="b\"",outcome="success"} 2
+gollm_client_requests_total{alias="b\"",outcome="timeout"} 1
+`,
+		`gollm_failovers_total{alias="a"} 1` + "\n",
+		"gollm_inflight_requests 1\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestPrometheusCoverage(t *testing.T) {
+	r := New()
+	r.Record(Attempt{Provider: "a", Model: "m", Status: 200, UsageState: "reported"})
+	out := prometheus(r)
+	if !strings.Contains(out, `gollm_usage_coverage_ratio{stream="json"} 1`+"\n") {
+		t.Errorf("missing json coverage in:\n%s", out)
+	}
+	if strings.Contains(out, `stream="sse"`) {
+		t.Errorf("sse has no samples:\n%s", out)
+	}
+}
+
+func TestAliasCardinalityIsBounded(t *testing.T) {
+	r := New()
+	for i := range maxAliases + 50 {
+		alias := fmt.Sprint(i)
+		req := r.Begin(time.Now())
+		req.Alias, req.Outcome = alias, OutcomeSuccess
+		r.Finish(req, time.Now())
+		r.FailoverStarted(alias)
+	}
+	out := prometheus(r)
+	labels := map[string]bool{}
+	for _, m := range regexp.MustCompile(`alias="([^"]*)"`).FindAllStringSubmatch(out, -1) {
+		labels[m[1]] = true
+	}
+	if len(labels) != maxAliases+1 || !labels[overflow] {
+		t.Errorf("alias labels = %d, %s present: %v", len(labels), overflow, labels[overflow])
+	}
+	for _, want := range []string{
+		`gollm_client_requests_total{alias="_other",outcome="success"} 50`,
+		`gollm_failovers_total{alias="_other"} 50`,
+	} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("missing %q", want)
 		}
 	}
 }

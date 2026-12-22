@@ -375,3 +375,47 @@ func TestNoFirstByteWhenClientLeavesEarly(t *testing.T) {
 		t.Errorf("request = %+v", r)
 	}
 }
+
+func wantMetrics(t *testing.T, base string, series ...string) string {
+	t.Helper()
+	_, body := get(t, base+"/metrics", "")
+	for _, want := range series {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("missing %q in:\n%s", want, body)
+		}
+	}
+	return body
+}
+
+func TestPassthroughLabel(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer up.Close()
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(up.URL, "fast", ""))
+	chat(t, ts.URL, "", `{"model":"p/real"}`)
+	readStats(t, ts.URL, 1)
+	body := wantMetrics(t, ts.URL, `gollm_client_requests_total{alias="_passthrough",outcome="upstream_error"} 1`)
+	if strings.Contains(body, "gollm_failovers_total{") {
+		t.Errorf("passthrough must not fail over:\n%s", body)
+	}
+}
+
+func TestAliasLabelsSurviveReload(t *testing.T) {
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	up := okUpstream(t)
+	s, ts, path := setup(t, yamlFor(up.URL, "a", ""))
+	chat(t, ts.URL, "", `{"model":"a"}`)
+	readStats(t, ts.URL, 1)
+
+	writeConfig(t, path, yamlFor(up.URL, "b", ""))
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	chat(t, ts.URL, "", `{"model":"b"}`)
+	readStats(t, ts.URL, 2)
+	wantMetrics(t, ts.URL,
+		`gollm_client_requests_total{alias="a",outcome="success"} 1`,
+		`gollm_client_requests_total{alias="b",outcome="success"} 1`)
+}

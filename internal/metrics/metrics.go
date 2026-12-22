@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -112,6 +113,7 @@ type Registry struct {
 	coverage   map[string]Coverage
 	durations  ring[time.Duration]
 	firstBytes ring[time.Duration]
+	aliases    map[string]*aliasCounters
 }
 
 // New returns an empty Registry.
@@ -120,6 +122,7 @@ func New() *Registry {
 		targets:  map[key]*counters{},
 		outcomes: map[Outcome]int64{},
 		coverage: map[string]Coverage{"json": {}, "sse": {}},
+		aliases:  map[string]*aliasCounters{},
 	}
 }
 
@@ -171,8 +174,8 @@ func (r *Registry) Snapshot() Snapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	s := Snapshot{
-		Targets:    make([]Target, 0, len(r.targets)),
+	return Snapshot{
+		Targets:    r.targetList(),
 		Recent:     r.recent.newestFirst(),
 		RateLimits: r.rateLimits.newestFirst(),
 
@@ -180,15 +183,45 @@ func (r *Registry) Snapshot() Snapshot {
 		Requests:        r.recentRequests(),
 		EvictedRequests: r.evicted,
 	}
+}
+
+// targetList returns the targets sorted by name. It must be called with the
+// lock held.
+func (r *Registry) targetList() []Target {
+	out := make([]Target, 0, len(r.targets))
 	for _, c := range r.targets {
 		t := c.Target
 		t.LatencyAvgMS, t.LatencyP95MS = stats(c.latencies.items)
-		s.Targets = append(s.Targets, t)
+		out = append(out, t)
 	}
-	slices.SortFunc(s.Targets, func(a, b Target) int {
+	slices.SortFunc(out, func(a, b Target) int {
 		return cmp.Or(strings.Compare(a.Provider, b.Provider), strings.Compare(a.Model, b.Model))
 	})
-	return s
+	return out
+}
+
+// exposition is the data behind one Prometheus scrape.
+type exposition struct {
+	targets  []Target
+	aliases  map[string]aliasCounters
+	inflight int64
+	coverage map[string]Coverage
+}
+
+// exposition copies what a scrape needs, without the recent requests.
+func (r *Registry) exposition() exposition {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e := exposition{
+		targets:  r.targetList(),
+		aliases:  make(map[string]aliasCounters, len(r.aliases)),
+		inflight: r.inflight,
+		coverage: maps.Clone(r.coverage),
+	}
+	for name, c := range r.aliases {
+		e.aliases[name] = aliasCounters{outcomes: maps.Clone(c.outcomes), failovers: c.failovers}
+	}
+	return e
 }
 
 // stats returns average and 95th percentile (nearest rank) in milliseconds.
@@ -210,7 +243,9 @@ var escapeLabel = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 
 // WritePrometheus writes the metrics in the Prometheus text format.
 func (r *Registry) WritePrometheus(w io.Writer) {
-	targets := r.Snapshot().Targets
+	e := r.exposition()
+	targets := e.targets
+	aliases := slices.Sorted(maps.Keys(e.aliases))
 
 	header := func(name, kind, help string) {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
@@ -248,6 +283,33 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	for _, t := range targets {
 		if t.CooldownUntil != nil {
 			sample("gollm_cooldown_until_timestamp_seconds", t, "", float64(t.CooldownUntil.Unix()))
+		}
+	}
+
+	header("gollm_client_requests_total", "counter", "Finished client requests.")
+	for _, a := range aliases {
+		outcomes := e.aliases[a].outcomes
+		for _, o := range slices.Sorted(maps.Keys(outcomes)) {
+			fmt.Fprintf(w, "gollm_client_requests_total{alias=\"%s\",outcome=\"%s\"} %d\n",
+				escapeLabel.Replace(a), escapeLabel.Replace(string(o)), outcomes[o])
+		}
+	}
+	header("gollm_failovers_total", "counter", "Client requests that moved on to a second target.")
+	for _, a := range aliases {
+		if n := e.aliases[a].failovers; n > 0 {
+			fmt.Fprintf(w, "gollm_failovers_total{alias=\"%s\"} %d\n", escapeLabel.Replace(a), n)
+		}
+	}
+	header("gollm_inflight_requests", "gauge", "Client requests in progress.")
+	fmt.Fprintf(w, "gollm_inflight_requests %d\n", e.inflight)
+
+	if e.coverage["json"].Total+e.coverage["sse"].Total == 0 {
+		return
+	}
+	header("gollm_usage_coverage_ratio", "gauge", "Share of completed responses that reported their usage.")
+	for _, stream := range []string{"json", "sse"} {
+		if c := e.coverage[stream]; c.Total > 0 {
+			fmt.Fprintf(w, "gollm_usage_coverage_ratio{stream=\"%s\"} %v\n", stream, float64(c.Reported)/float64(c.Total))
 		}
 	}
 }

@@ -21,6 +21,36 @@ const (
 	OutcomeInterrupted   Outcome = "interrupted"
 )
 
+// Alias labels of the requests that have no configured alias, and the bound on
+// the number of labels. Beyond it, new aliases are counted as overflow.
+const (
+	aliasPassthrough = "_passthrough" // a provider/model name, set by the proxy
+	aliasNone        = "_none"        // rejected before the alias was known
+	maxAliases       = 200
+)
+
+// aliasCounters are the logical requests of one alias label.
+type aliasCounters struct {
+	outcomes  map[Outcome]int64
+	failovers int64
+}
+
+// alias must be called with the lock held.
+func (r *Registry) alias(name string) *aliasCounters {
+	if name == "" {
+		name = aliasNone
+	}
+	if c, ok := r.aliases[name]; ok {
+		return c
+	}
+	if len(r.aliases) >= maxAliases && name != overflow {
+		return r.alias(overflow)
+	}
+	c := &aliasCounters{outcomes: map[Outcome]int64{}}
+	r.aliases[name] = c
+	return c
+}
+
 // Request is one logical client request and its upstream attempts. It never
 // contains keys or content. The goroutine serving the request owns it until
 // Finish; the Registry keeps its own copy.
@@ -102,6 +132,7 @@ func (r *Registry) Finish(req *Request, now time.Time) {
 	defer r.mu.Unlock()
 	r.inflight--
 	r.outcomes[req.Outcome]++
+	r.alias(req.Alias).outcomes[req.Outcome]++
 	r.durations.add(req.Duration, windowSize)
 	if req.FirstByte > 0 {
 		r.firstBytes.add(req.FirstByte, windowSize)
@@ -118,6 +149,7 @@ func (r *Registry) FailoverStarted(alias string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.failovers++
+	r.alias(alias).failovers++
 }
 
 // cover counts a completed response in the usage coverage. It must be called
