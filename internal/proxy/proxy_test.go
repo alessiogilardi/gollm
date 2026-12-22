@@ -1578,6 +1578,8 @@ func TestBodyReuseSameModel(t *testing.T) {
 	if w := chatOnce(t, y, streamReq); w.Code != 200 {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
 	if len(u.bodies) != 2 || !bytes.Equal(u.bodies[0], u.bodies[1]) {
 		t.Fatalf("bodies = %q", u.bodies)
 	}
@@ -2034,6 +2036,8 @@ func TestRedirectResendsSameBody(t *testing.T) {
 	if res, out := g.post(t, req); res.StatusCode != 200 || out != okBody {
 		t.Fatalf("%d %s", res.StatusCode, out)
 	}
+	mu.Lock() // the HTTP round trip is no happens-before edge for the race detector
+	defer mu.Unlock()
 	if len(bodies) != 2 || len(bodies[0]) == 0 || !bytes.Equal(bodies[0], bodies[1]) {
 		t.Errorf("bodies = %q", bodies)
 	}
