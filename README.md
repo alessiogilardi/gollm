@@ -105,6 +105,7 @@ aliases:
 |---|---|---|
 | `server.api_key_env` | nessuno | Variabile con la chiave richiesta su `/v1/*`. Se è indicata ma vuota, il gateway non parte. |
 | `server.max_body_bytes` | 10 MiB | Oltre questa soglia risponde 413. |
+| `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
 | `timeouts.first_data` | `30s` | Attesa dopo gli header fino al primo dato: in una risposta SSE (`text/event-stream`) il primo evento `data:`, altrimenti il primo byte del corpo, anche nelle risposte non in streaming. Deve essere positivo. |
@@ -399,7 +400,7 @@ Ogni richiesta finita ha un solo esito:
 | Esito | Quando |
 |---|---|
 | `success` | risposta completata |
-| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto |
+| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto, limite di concorrenza raggiunto (`gateway_busy`) |
 | `upstream_error` | tutte le destinazioni fallite, oppure uno stato che non fa scattare il failover (per esempio 400) inoltrato dal provider |
 | `timeout` | tutte le destinazioni fallite per timeout |
 | `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx o 3xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |
@@ -412,6 +413,7 @@ Le metriche Prometheus delle richieste:
 | `gollm_client_requests_total` | counter | `alias`, `outcome` | Richieste finite |
 | `gollm_failovers_total` | counter | `alias` | Richieste che hanno avviato un secondo tentativo, contate quando parte |
 | `gollm_inflight_requests` | gauge | nessuna | Richieste in corso, comprese quelle che poi verranno rifiutate |
+| `gollm_admitted_requests` | gauge | nessuna | Richieste di chat ammesse e in corso: autenticate ed entro `server.max_concurrent` (contate anche senza limite) |
 | `gollm_usage_coverage_ratio` | gauge | `stream` (`json`, `sse`) | Quota, dall'avvio, delle risposte 2xx completate che hanno comunicato entrambi i conteggi dei token; la serie manca finché non ce n'è nessuna. La label segue il formato della risposta, non il campo `stream` della richiesta: un provider che risponde JSON a una richiesta in streaming conta in `json` |
 
 La label `alias` è un alias configurato, oppure `_passthrough` (richiesta `provider/modello`),
