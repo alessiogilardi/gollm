@@ -61,10 +61,10 @@ aliases:
     # answers all_targets_cooling without calling a provider.
     # when_all_cooling: refuse
     targets:
-      - {provider: groq, model: openai/gpt-oss-20b}
       # A target may declare what it cannot take, "images" and/or "tools":
-      # such requests skip it.
+      # such requests skip it. To try it, replace the groq line below with:
       # - {provider: groq, model: openai/gpt-oss-20b, unsupported: [images]}
+      - {provider: groq, model: openai/gpt-oss-20b}
       - {provider: gemini, model: gemini-3.5-flash-lite}
       # DOUBT: free variants on OpenRouter come and go.
       - {provider: openrouter, model: "google/gemma-4-31b-it:free"}
