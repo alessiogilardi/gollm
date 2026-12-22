@@ -105,6 +105,12 @@ il ritardo aggiunto, p95 delle differenze a coppie con l'accesso diretto (`added
 | `1386d03` (inizio fase 3) | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 58,5 (56,3–59,6) | — | — | — | — | — | a riposo 12,4, dopo 58,7 |
 | `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 55,1 (52,4–56,0) | — | — | — | — | — | a riposo 12,3, dopo 55,2; **sopra i 50 MiB del criterio di uscita** |
 | `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 200 KiB, `GOMEMLIMIT=48MiB` | 250 / 250 | picco 51,9 (51,4–52,4) | — | — | — | — | — | a riposo 12,4, dopo 51,9 |
+| `2cbd633` (prima della correzione finale) | memtest: SSE, 50 stream, 4 KiB | 250 / 250 | picco 26,7 (25,2–27,1) | — | — | — | — | — | stessa sessione della riga `b69b028` |
+| `b69b028` (correzione finale) | memtest: SSE, 50 stream, 4 KiB | 250 / 250 | picco 26,2 (25,4–26,3) | — | — | — | — | — | a riposo 12,3 |
+| `2cbd633` (prima della correzione finale) | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 53,8 (52,3–54,4) | — | — | — | — | — | stessa sessione della riga `b69b028` |
+| `b69b028` (correzione finale) | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 54,1 (53,3–54,7) | — | — | — | — | — | a riposo 12,3, dopo 54,1; **sopra i 50 MiB del criterio di uscita** |
+| `2cbd633` (prima della correzione finale) | memtest: SSE, 50 stream, 200 KiB, `GOMEMLIMIT=48MiB` | 150 / 150 | picco 51,8 (51,3–52,5) | — | — | — | — | — | 3 esecuzioni |
+| `b69b028` (correzione finale) | memtest: SSE, 50 stream, 200 KiB, `GOMEMLIMIT=48MiB` | 150 / 150 | picco 52,1 (50,6–52,4) | — | — | — | — | — | 3 esecuzioni |
 | `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 200 KiB, `GOGC=50` | 250 / 250 | picco 50,0 (49,5–51,6) | — | — | — | — | — | a riposo 12,5, dopo 50,0 |
 | `e9b4293` (fine fase 3) | memtest: SSE, 50 stream, 200 KiB, `GOGC=20` | 250 / 250 | picco 47,1 (46,3–47,2) | — | — | — | — | — | a riposo 13,1, dopo 47,2 |
 | `e9b4293` (fine fase 3) | pressione: SSE, 50 stream, 1 MiB, nessun limite | 150 / 150 | picco 162,7 (158,6–165,8) | — | — | — | — | — | 3 esecuzioni; 50 accettate per esecuzione; a riposo 12,3, dopo 1 s 162,9, dopo 30 s 162,9; `max_body_bytes: 4194304` |
@@ -231,6 +237,31 @@ Il tracciamento delle richieste (fase 2) è sempre attivo. La prova di pressione
   ritmo può essere diverso. Il `loadtest` con 200 KiB e 50 client finisce a 68,0 MB, sopra il picco di
   `memtest`, perché ripete le richieste per più tempo.
 - Manca la misura sul Raspberry Pi 3 (riga da compilare a mano nella tabella).
+
+### Correzione finale: il corpo inoltrato durante lo stream
+
+La premessa della spec («il corpo serializzato resta vivo attraverso `res.Request`») era vera solo
+a metà: azzerare `res.Request` non lo liberava, perché il `Transport` di `net/http` tiene la
+richiesta in uscita, con il suo `Body` e il suo `GetBody`, finché la risposta non è finita. Con un
+prompt da 16 MiB tenuto aperto dopo il primo evento l'heap vivo cresceva di 16,1 MiB. `b69b028`
+dà al transport un lettore che lascia andare i byte appena li ha inviati, e un `GetBody` che legge
+da un contenitore svuotato prima dell'inoltro: nella stessa prova l'heap vivo cresce di 0,1 MiB
+(`TestEncodedBodyFreedDuringRelay`). I byte inviati restano identici, anche quando l'upstream
+risponde prima di aver letto il corpo, e i redirect e i nuovi tentativi del transport li inviano
+di nuovo.
+
+`memtest`, stessa sessione, 5 esecuzioni (3 con `GOMEMLIMIT=48MiB`, dato all'ambiente di
+`memtest`, che lo passa al gateway):
+
+- 200 KiB: 53,8 (52,3–54,4) → 54,1 MB (53,3–54,7). Nessuna differenza misurabile.
+- 200 KiB con `GOMEMLIMIT=48MiB`: 51,8 → 52,1 MB.
+- 4 KiB: 26,7 → 26,2 MB.
+
+Il picco di RSS si forma mentre le 50 richieste vengono lette e codificate, quando corpo letto,
+campi decodificati e corpo serializzato sono vivi insieme; quello che si libera dopo, durante lo
+stream, il runtime non lo restituisce subito al sistema. La correzione serve agli stream lunghi
+che si sovrappongono a richieste nuove, non a questa prova. **Il criterio di uscita resta non
+raggiunto**: 54,1 MB senza `GOMEMLIMIT`, contro una soglia di 50 MiB che non cambia.
 
 ## Limiti di queste misure
 

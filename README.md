@@ -247,16 +247,18 @@ upstream:
 | Scenario | RSS |
 |---|---|
 | A riposo | 12 MB |
-| 50 stream, prompt da 4 KB | 27 MB |
-| 50 stream, prompt da 200 KB | 55 MB (52–56) |
+| 50 stream, prompt da 4 KB | 26 MB |
+| 50 stream, prompt da 200 KB | 54 MB (53–55) |
 | 50 stream, prompt da 200 KB, `GOMEMLIMIT=48MiB` | 52 MB (51–52) |
 | 50 stream, prompt da 200 KB, `GOGC=50` | 50 MB (50–52) |
 | 50 stream, prompt da 200 KB, `GOGC=20` | 47 MB (46–47) |
 
 L'obiettivo di 30 MB è rispettato con prompt normali, **non** con 50 prompt molto grandi insieme,
 perché le richieste passano per la memoria per essere riscritte. La fase 3 ha ridotto le copie del
-corpo (−39% di byte allocati per una richiesta da 200 KB con due tentativi), ma il picco da
-200 KB resta sopra i 50 MB senza impostazioni del runtime: i dettagli sono in
+corpo (−39% di byte allocati per una richiesta da 200 KB con due tentativi) e libera il corpo
+inoltrato appena l'upstream risponde, invece che a fine stream. Il picco da 200 KB però resta
+sopra i 50 MB senza impostazioni del runtime, perché si forma mentre le richieste vengono lette e
+riscritte, prima dello stream: il criterio di uscita della fase 3 non è raggiunto. I dettagli sono in
 [`docs/misure/baseline.md`](docs/misure/baseline.md).
 
 Due variabili d'ambiente del runtime Go scambiano memoria con CPU. Con 50 client e prompt da

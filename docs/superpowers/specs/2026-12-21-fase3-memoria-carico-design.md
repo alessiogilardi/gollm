@@ -15,7 +15,9 @@ Con 50 stream da 200 KiB il picco è di circa 57 MiB contro un obiettivo di 50. 
 | `GOGC=50` | 50,8–51,6 MiB |
 | `GOMEMLIMIT=40MiB` | 48,4–49,4 MiB |
 
-Durante lo stream restano vivi il corpo serializzato, attraverso `res.Request`, e la mappa dei campi.
+Durante lo stream restano vivi il corpo serializzato e la mappa dei campi.
+
+*Correzione a fine fase:* il corpo serializzato non resta vivo solo attraverso `res.Request`: il `Transport` di `net/http` tiene la richiesta in uscita, con `Body` e `GetBody`, fino alla fine della risposta. Azzerare `res.Request` non basta; serve un corpo che il gateway possa svuotare prima dell'inoltro (vedi `heldBody` in `internal/proxy` e la sezione «Fase 3» di `docs/misure/baseline.md`).
 
 ## Obiettivi
 
@@ -75,7 +77,7 @@ Il limite di concorrenza è spento di default *[scelta di Claude: la decisione e
 
 - `parseRequest` legge con un buffer di capacità `Content-Length` + 512 byte, se ammesso dal limite.
 - `buildBody` riusa il risultato fra tentativi con stesso modello e stessa decisione su `include_usage`.
-- Prima di `relay`, `req.fields` e `res.Request` diventano nil.
+- Prima di `relay`, `req.fields` diventa nil e il corpo serializzato viene rilasciato (in origine: `res.Request` diventa nil, che non bastava; vedi la correzione sopra).
 - Il README documenta `GOMEMLIMIT` e `GOGC` per il Pi, con i numeri misurati.
 
 ## Lasciato a chi implementa
