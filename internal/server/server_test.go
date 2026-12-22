@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,8 +10,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeConfig(t *testing.T, path, body string) {
@@ -171,5 +174,200 @@ func TestReloadDoesNotInterruptStreams(t *testing.T) {
 	close(release)
 	if rest, err := io.ReadAll(br); err != nil || string(rest) != "data: two\n" {
 		t.Errorf("rest = %q %v", rest, err)
+	}
+}
+
+// statsView is the part of /stats the tracking tests read.
+type statsView struct {
+	Service struct {
+		Inflight int64            `json:"inflight"`
+		Outcomes map[string]int64 `json:"outcomes"`
+	} `json:"service"`
+	Requests []struct {
+		ID          string            `json:"id"`
+		Outcome     string            `json:"outcome"`
+		Status      int               `json:"status"`
+		FirstByteMS *int64            `json:"first_byte_ms"`
+		Attempts    []json.RawMessage `json:"attempts"`
+	} `json:"requests"`
+}
+
+var outcomes = map[string]bool{
+	"success": true, "rejected": true, "upstream_error": true,
+	"timeout": true, "canceled": true, "interrupted": true,
+}
+
+// readStats waits until /stats holds n requests, none in flight, and checks
+// that every recorded outcome is a known one.
+func readStats(t *testing.T, base string, n int) statsView {
+	t.Helper()
+	var st statsView
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		_, body := get(t, base+"/stats", "")
+		st = statsView{}
+		if err := json.Unmarshal([]byte(body), &st); err != nil {
+			t.Fatal(err)
+		}
+		if (len(st.Requests) >= n && st.Service.Inflight == 0) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(st.Requests) != n {
+		t.Fatalf("requests = %d, want %d", len(st.Requests), n)
+	}
+	for o := range st.Service.Outcomes {
+		if !outcomes[o] {
+			t.Errorf("unknown outcome %q in %v", o, st.Service.Outcomes)
+		}
+	}
+	for _, r := range st.Requests {
+		if !outcomes[r.Outcome] {
+			t.Errorf("request %s has outcome %q", r.ID, r.Outcome)
+		}
+	}
+	return st
+}
+
+func chat(t *testing.T, base, key, body string) (*http.Response, string) {
+	t.Helper()
+	req, _ := http.NewRequest("POST", base+"/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return res, string(b)
+}
+
+func okUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"x","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	t.Cleanup(up.Close)
+	return up
+}
+
+var hexID = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+func TestRequestIDHeader(t *testing.T) {
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	t.Setenv("TEST_GATEWAY_KEY", "gateway-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "fast", "server: {api_key_env: TEST_GATEWAY_KEY}"))
+
+	cases := []struct {
+		name, key, body string
+		status          int
+	}{
+		{"success", "gateway-secret", `{"model":"fast"}`, 200},
+		{"unknown model", "gateway-secret", `{"model":"nope"}`, 404},
+		{"wrong key", "wrong", `{"model":"fast"}`, 401},
+	}
+	for i, c := range cases {
+		res, _ := chat(t, ts.URL, c.key, c.body)
+		id := res.Header.Get("X-Request-ID")
+		if res.StatusCode != c.status || !hexID.MatchString(id) {
+			t.Errorf("%s: status %d, X-Request-ID %q", c.name, res.StatusCode, id)
+		}
+		if st := readStats(t, ts.URL, i+1); st.Requests[0].ID != id {
+			t.Errorf("%s: header %q, latest request %q", c.name, id, st.Requests[0].ID)
+		}
+	}
+}
+
+func TestAuthRejectionTracked(t *testing.T) {
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	t.Setenv("TEST_GATEWAY_KEY", "gateway-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "fast", "server: {api_key_env: TEST_GATEWAY_KEY}"))
+	if res, _ := chat(t, ts.URL, "wrong", `{"model":"fast"}`); res.StatusCode != 401 {
+		t.Fatalf("status = %d", res.StatusCode)
+	}
+	st := readStats(t, ts.URL, 1)
+	if st.Service.Outcomes["rejected"] != 1 || st.Requests[0].Status != 401 || len(st.Requests[0].Attempts) != 0 {
+		t.Errorf("stats = %+v", st)
+	}
+}
+
+func TestInterruptedIsFinishedOnce(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: a\n\n")
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	defer up.Close()
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(up.URL, "fast", ""))
+
+	res, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"fast","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(res.Body)
+	res.Body.Close()
+	st := readStats(t, ts.URL, 1)
+	if st.Requests[0].Outcome != "interrupted" || st.Service.Inflight != 0 || st.Service.Outcomes["interrupted"] != 1 {
+		t.Errorf("stats = %+v", st)
+	}
+}
+
+func TestModelsNotTracked(t *testing.T) {
+	_, ts, _ := setup(t, yamlFor("http://up.test", "fast", ""))
+	if code, _ := get(t, ts.URL+"/v1/models", ""); code != 200 {
+		t.Fatalf("models: %d", code)
+	}
+	readStats(t, ts.URL, 0)
+}
+
+func TestFirstByteOnAnyBody(t *testing.T) {
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	t.Setenv("TEST_GATEWAY_KEY", "gateway-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "fast", "server: {api_key_env: TEST_GATEWAY_KEY}"))
+	for i, c := range []struct{ key, body string }{
+		{"gateway-secret", `{"model":"fast"}`},
+		{"gateway-secret", `{"model":"nope"}`},
+		{"wrong", `{"model":"fast"}`},
+	} {
+		chat(t, ts.URL, c.key, c.body)
+		if st := readStats(t, ts.URL, i+1); st.Requests[0].FirstByteMS == nil {
+			t.Errorf("request %d (%+v): first_byte_ms is null", i, st.Requests[0])
+		}
+	}
+}
+
+func TestNoFirstByteWhenClientLeavesEarly(t *testing.T) {
+	arrived := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body) // so the server notices the gateway leaving
+		close(arrived)
+		<-r.Context().Done()
+	}))
+	defer up.Close()
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(up.URL, "fast", ""))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+"/v1/chat/completions", strings.NewReader(`{"model":"fast"}`))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			res.Body.Close()
+		}
+	}()
+	<-arrived
+	cancel()
+	<-done
+	st := readStats(t, ts.URL, 1)
+	if r := st.Requests[0]; r.Outcome != "canceled" || r.FirstByteMS != nil {
+		t.Errorf("request = %+v", r)
 	}
 }
