@@ -135,7 +135,10 @@ il ritardo aggiunto, p95 delle differenze a coppie con l'accesso diretto (`added
 | `e9b4293` (fine fase 3) | `BenchmarkChat/200KiB-1attempt` | — | — | 839005 (835818–855365) | — | — | — | — | 814717 (641630–831401) ns/op; 181 allocs/op |
 | `1386d03` (inizio fase 3) | `BenchmarkChat/200KiB-2attempts` | — | — | 1497370 (1482398–1507798) | — | — | — | — | 1262498 (1162875–1405446) ns/op; 338 allocs/op |
 | `e9b4293` (fine fase 3) | `BenchmarkChat/200KiB-2attempts` | — | — | 915463 (908754–925084) | — | — | — | — | 1017240 (994158–1116019) ns/op; 294 allocs/op |
-| Raspberry Pi 3, fine fase 3 (da compilare a mano: memtest 4 KiB e 200 KiB, con e senza `GOMEMLIMIT=48MiB`, e prova di pressione) | | | | | | | | | |
+| `0612546` (fine fase 3), Raspberry Pi 3, aarch64 | memtest: SSE, 50 stream, 4 KiB | 250 / 250 | picco 18,3 (18,1–18,8) | — | — | — | — | — | a riposo 7,0–7,2, dopo 18,3 |
+| `0612546` (fine fase 3), Raspberry Pi 3, aarch64 | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 42,9 (25,4–44,2) | — | — | — | — | — | a riposo 7,0–7,2, dopo 15,4–44,2 |
+| `0612546` (fine fase 3), Raspberry Pi 3, aarch64 | memtest: SSE, 50 stream, 200 KiB, `GOMEMLIMIT=48MiB` | 250 / 250 | picco 33,2 (30,1–44,9) | — | — | — | — | — | a riposo 7,0–7,2, dopo 17,3–41,2 |
+| `0612546` (fine fase 3), Raspberry Pi 3, aarch64 | memtest: pressione, 50 prompt da 1 MiB, `max_concurrent: 10` | 10 / 10 accettate, 40 rifiutate | picco 41,9 | — | — | — | — | — | 1 esecuzione; dopo 30 s 42,0 |
 
 ## Pause del GC
 
@@ -236,7 +239,17 @@ Il tracciamento delle richieste (fase 2) è sempre attivo. La prova di pressione
   della prova: il runtime Go restituisce la memoria al sistema a poco a poco, e su Linux il
   ritmo può essere diverso. Il `loadtest` con 200 KiB e 50 client finisce a 68,0 MB, sopra il picco di
   `memtest`, perché ripete le richieste per più tempo.
-- Manca la misura sul Raspberry Pi 3 (riga da compilare a mano nella tabella).
+- Misura sul Raspberry Pi 3 (aarch64, binari compilati da `0612546`), 5 esecuzioni intercalate:
+  - 4 KiB: picco 18,3 MB; 200 KiB: 42,9 MB (25,4–44,2); 200 KiB con `GOMEMLIMIT=48MiB`:
+    33,2 MB (30,1–44,9). A riposo 7,0–7,2 MB, contro 12,4 su macOS.
+  - **Sul Pi il criterio di uscita è rispettato**: 42,9 MB senza `GOMEMLIMIT`, sotto i 50 MiB. Il
+    mancato rispetto riguarda solo la misura su macOS arm64, dove il runtime e l'allocatore hanno
+    pagine e soglie diverse.
+  - La dispersione a 200 KiB è ampia (un picco a 25,4 MB): `memtest` campiona la RSS a intervalli
+    e su una CPU lenta può non cogliere il massimo. La mediana è il valore da usare.
+  - Prova di pressione con `max_concurrent: 10`, una esecuzione: picco 41,9 MB, 10 accettate e 40
+    rifiutate, tutte le accettate complete; dopo 30 s la RSS è ancora 42,0 MB. La prova senza
+    limite non è stata eseguita sul Pi.
 
 ### Correzione finale: il corpo inoltrato durante lo stream
 
@@ -272,4 +285,4 @@ raggiunto**: 54,1 MB senza `GOMEMLIMIT`, contro una soglia di 50 MiB che non cam
 - Heap vivo, goroutine e connessioni non si leggono dall'esterno senza un endpoint di debug, che
   non c'è: resta una lacuna rispetto a P1. L'heap della tabella sopra viene dalla traccia del GC.
 - La prova di pressione sulla memoria (1 MiB con limite configurato) è nella sezione «Fase 3».
-- Manca la misura sul Raspberry Pi 3: i valori di un M4 Pro non dicono nulla sui tempi del Pi.
+- Sul Raspberry Pi 3 c'è solo la memoria della fase 3: i tempi di `loadtest` sul Pi non sono misurati.

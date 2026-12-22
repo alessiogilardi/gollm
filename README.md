@@ -258,7 +258,8 @@ perché le richieste passano per la memoria per essere riscritte. La fase 3 ha r
 corpo (−39% di byte allocati per una richiesta da 200 KB con due tentativi) e libera il corpo
 inoltrato appena l'upstream risponde, invece che a fine stream. Il picco da 200 KB però resta
 sopra i 50 MB senza impostazioni del runtime, perché si forma mentre le richieste vengono lette e
-riscritte, prima dello stream: il criterio di uscita della fase 3 non è raggiunto. I dettagli sono in
+riscritte, prima dello stream: su macOS il criterio di uscita della fase 3 non è raggiunto, sul
+Pi sì (vedi sotto). I dettagli sono in
 [`docs/misure/baseline.md`](docs/misure/baseline.md).
 
 Due variabili d'ambiente del runtime Go scambiano memoria con CPU. Con 50 client e prompt da
@@ -280,7 +281,9 @@ arriva a 163 MB senza limite e a 54 MB con `max_concurrent: 10`. Sul Pi, con `Me
 servizio, è `max_concurrent` che evita l'arresto per memoria esaurita sotto molti prompt grandi
 insieme. Lascia `GOGC` al default; abbassalo (`Environment=GOGC=50` nel servizio) solo se la
 memoria conta più della CPU. Dopo un picco la RSS scende lentamente: 30 secondi dopo la prova non
-è ancora calata. I valori su Linux ARM saranno diversi: rimisura sul Pi.
+è ancora calata. Sul Raspberry Pi 3 (aarch64, mediana di 5) i valori sono più bassi: 7 MB a riposo,
+18 MB con 50 stream da 4 KB, 43 MB con 50 stream da 200 KB, 33 MB con `GOMEMLIMIT=48MiB`, 42 MB
+nella prova di pressione con `max_concurrent: 10`.
 
 ```sh
 GOOS=linux GOARCH=arm64 go build -o dist/memtest ./tools/memtest   # poi copialo sul Pi

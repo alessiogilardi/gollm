@@ -46,13 +46,13 @@ Sessione del 21–22 dicembre 2026. **Fasi 0–2** pushate (`v0.0.0`, `v0.1.0`, 
   - **Avvio di `body_timeout`:** dopo autenticazione e ammissione.
   - **Rifiuto per tempo scaduto:** il limite di tempo sulla lettura resta attivo, per limitare la lettura del corpo rimasto.
 - Da fare dall'utente:
-  - misura sul Pi, nella riga vuota di `docs/misure/baseline.md`;
   - scegliere se impostare `max_concurrent` e `GOGC` nel servizio.
 - Imprecisioni rimandate (22): elenco completo nel resoconto della fase. Le principali:
   - test con soglie di tempo strette che possono fallire su una CI lenta;
   - un memtest in cui tutte le richieste vengono rifiutate termina con successo;
   - `TimeoutsFor` dà zero su un `Config` non creato da `Parse`;
   - alcune formulazioni in `baseline.md`.
+- Misura sul Pi (aarch64), fatta il 22 dicembre: picco a 200 KiB 42,9 MB senza `GOMEMLIMIT`, quindi sul Pi il criterio di uscita è rispettato. Dettagli in `docs/misure/baseline.md`.
 - Prossima fase: 4.
 
 ## Fase 2: esito
