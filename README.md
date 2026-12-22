@@ -107,6 +107,7 @@ aliases:
 | `server.max_body_bytes` | 10 MiB | Oltre questa soglia risponde 413. |
 | `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. Questo rifiuto, come il 401 della chiave errata, arriva subito anche a un client che sta ancora inviando il corpo; se la richiesta ha un corpo, la risposta chiude la connessione. |
 | `server.body_timeout` | `30s` | Tempo massimo per ricevere il corpo della richiesta, da quando è ammessa. Allo scadere risponde 408 `body_timeout`, chiude la connessione e libera il posto. Deve essere positivo. |
+| `server.passthrough` | `true` | Se `false`, un nome `provider/modello` riceve 404 `model_not_found`, la stessa risposta di un modello sconosciuto, senza chiamare nessun provider: si usano solo gli alias. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
 | `timeouts.first_data` | `30s` | Attesa dopo gli header fino al primo dato: in una risposta SSE (`text/event-stream`) il primo evento `data:`, altrimenti il primo byte del corpo, anche nelle risposte non in streaming. Deve essere positivo. |
@@ -114,6 +115,7 @@ aliases:
 | `cooldown.rate_limit` | `60s` | Dopo un 429 senza `Retry-After`. |
 | `cooldown.error` | `15s` | Dopo errore di rete, timeout (compreso `idle timeout`), 5xx, un errore dentro una risposta 200 (`upstream stream error`) o `no data before limit`. `0s` lo disattiva. |
 | `aliases.*.when_all_cooling` | `retry` | Cosa fare quando nessuna destinazione utilizzabile è fuori cooldown: `retry` ci prova comunque, `refuse` risponde subito `all_targets_cooling` (vedi [Strategia e failover](#strategia-e-failover)). |
+| `aliases.*.targets[].unsupported` | `[]` | Capacità che quella destinazione non supporta: `images`, `tools`. Una capacità non dichiarata resta sconosciuta e la destinazione la riceve (vedi [Capacità dichiarate](#capacità-dichiarate)). |
 | `providers.*.include_usage` | `false` | Aggiunge `stream_options.include_usage` alle richieste in streaming. |
 | `providers.*.timeouts` | assente | Gli stessi campi di `timeouts`, solo per quel provider: ogni campo assente eredita quello globale, con le stesse regole; `idle: 0s` esplicito spegne l'idle per quel provider. Esempio: `timeouts: {first_data: 90s}`. |
 
@@ -140,13 +142,30 @@ una riga finisce con LF, CR o CRLF, e un BOM UTF-8 all'inizio dello stream viene
 | `priority` | Sempre la prima destinazione; se è in cooldown decide `when_all_cooling`. | Dalla prima disponibile, scendendo nella lista. |
 | `round-robin` | Una destinazione a turno, saltando quelle in cooldown. | Come a sinistra, ma se fallisce prova le altre. |
 
-Se tutte le destinazioni sono in cooldown, con `when_all_cooling: retry` (default) vengono
-riprovate comunque. Con `refuse` il gateway non chiama nessun provider e risponde subito con codice
+Se tutte le destinazioni sono in cooldown, con `when_all_cooling: retry` (default) il gateway ci
+prova comunque: con `failover: true` le prova tutte, altrimenti solo quella di turno (per
+`priority`, la prima). Con `refuse` il gateway non chiama nessun provider e risponde subito con codice
 `all_targets_cooling`: `429` se sono tutte in cooldown per quota (429), altrimenti `503`, con
 `Retry-After` alla prima scadenza (in secondi, per eccesso, minimo 1).
 
 Un alias `priority` senza failover è vincolato alla prima destinazione: non passa mai a un'altra,
 quindi con `refuse` contano solo il cooldown e la causa della prima.
+
+#### Capacità dichiarate
+
+Una destinazione può dichiarare cosa non supporta con `unsupported: [images, tools]`. Prima di
+strategia e cooldown il gateway toglie le destinazioni che non possono servire la richiesta:
+
+- una richiesta **usa `tools`** se il campo `tools` è un array non vuoto (`"tools": []` non conta);
+- **usa `images`** se un messaggio ha `content` di tipo array con una parte di `type`
+  `image_url`. Si leggono solo i tipi delle parti: un testo che contiene `image_url` non conta.
+
+Il controllo avviene solo se almeno una destinazione dell'alias dichiara `unsupported`; per gli
+altri alias e per i nomi `provider/modello` il corpo non viene esaminato. Il cooldown e
+`when_all_cooling` considerano solo le destinazioni compatibili. Se non ne resta nessuna, il
+gateway risponde `400` con codice `no_compatible_target` (`invalid_request_error`), senza chiamare
+nessun provider. Un alias vincolato (`priority` senza failover) con la prima destinazione
+incompatibile risponde `no_compatible_target`: non passa alla seconda.
 
 - **Si passa alla successiva** con errore di rete, timeout (degli header o del primo dato),
   401, 403, 404, 408, 429, 5xx, risposta 2xx senza dati e chiave mancante.
@@ -449,7 +468,7 @@ Ogni richiesta finita ha un solo esito:
 | Esito | Quando |
 |---|---|
 | `success` | risposta completata |
-| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto o troppo lungo (`model_too_long`), corpo non arrivato in tempo (`body_timeout`), limite di concorrenza raggiunto (`gateway_busy`), destinazioni tutte in cooldown (`all_targets_cooling`) |
+| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto o troppo lungo (`model_too_long`), corpo non arrivato in tempo (`body_timeout`), limite di concorrenza raggiunto (`gateway_busy`), destinazioni tutte in cooldown (`all_targets_cooling`), nessuna destinazione compatibile (`no_compatible_target`) |
 | `upstream_error` | tutte le destinazioni fallite, oppure uno stato che non fa scattare il failover (per esempio 400) inoltrato dal provider |
 | `timeout` | tutte le destinazioni fallite per timeout |
 | `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx o 3xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |
