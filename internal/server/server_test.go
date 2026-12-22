@@ -213,9 +213,15 @@ var outcomes = map[string]bool{
 // that every recorded outcome is a known one.
 func readStats(t *testing.T, base string, n int) statsView {
 	t.Helper()
+	return readStatsWith(t, base, "", n)
+}
+
+// readStatsWith is readStats for a /stats that needs key.
+func readStatsWith(t *testing.T, base, key string, n int) statsView {
+	t.Helper()
 	var st statsView
 	for deadline := time.Now().Add(2 * time.Second); ; {
-		_, body := get(t, base+"/stats", "")
+		_, body := get(t, base+"/stats", key)
 		st = statsView{}
 		if err := json.Unmarshal([]byte(body), &st); err != nil {
 			t.Fatal(err)
@@ -703,6 +709,13 @@ func TestDashboardSections(t *testing.T) {
 	if regexp.MustCompile(`\.innerHTML\s*=`).MatchString(page) {
 		t.Error("page assigns innerHTML: client data must go through textContent")
 	}
+	// The login for a protected /stats.
+	for _, want := range []string{`<form id="login"`, `type="password"`, "Accedi", `"gollmd-key"`,
+		"sessionStorage", `"Bearer "`, "401"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page does not contain %s", want)
+		}
+	}
 }
 
 // failingWriter writes nothing.
@@ -948,6 +961,12 @@ func TestLimitLoweredByReload(t *testing.T) {
 // stops. It returns the response, read whole, and how long it took.
 func stalledUpload(t *testing.T, base, key string) (*http.Response, string, net.Conn, time.Duration) {
 	t.Helper()
+	return stalledRequest(t, base, "POST /v1/chat/completions", key)
+}
+
+// stalledRequest is stalledUpload for any method and path.
+func stalledRequest(t *testing.T, base, route, key string) (*http.Response, string, net.Conn, time.Duration) {
+	t.Helper()
 	const body = `{"model":"fast","messages":[]}`
 	conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
 	if err != nil {
@@ -959,8 +978,8 @@ func stalledUpload(t *testing.T, base, key string) (*http.Response, string, net.
 		auth = "Authorization: Bearer " + key + "\r\n"
 	}
 	started := time.Now()
-	fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-		auth, len(body), body[:len(body)/2])
+	fmt.Fprintf(conn, "%s HTTP/1.1\r\nHost: x\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		route, auth, len(body), body[:len(body)/2])
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	br := bufio.NewReader(conn)
 	res, err := http.ReadResponse(br, nil)
@@ -1238,4 +1257,99 @@ func TestClientsInStats(t *testing.T) {
 		app.Outcomes["rejected"] != 1 || app.PromptTokens != 1 || app.CompletionTokens != 1 {
 		t.Errorf("app1 = %+v", app)
 	}
+}
+
+const protectedConfig = "server: {api_key_env: TEST_GATEWAY_KEY, protect_monitoring: true, clients: {app1: TEST_CLIENT_KEY1, app2: TEST_CLIENT_KEY2}}"
+
+func TestMonitoringProtected(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "uniquealias", protectedConfig))
+	if res, _ := chat(t, ts.URL, "one-secret", `{"model":"uniquealias"}`); res.StatusCode != 200 {
+		t.Fatalf("chat: %d", res.StatusCode)
+	}
+
+	for _, path := range []string{"/stats", "/metrics"} {
+		for _, key := range []string{"", "wrong-secret", "one-secret", "two-secret"} {
+			code, body := get(t, ts.URL+path, key)
+			if code != 401 || !strings.Contains(body, "invalid_api_key") || strings.Contains(body, "uniquealias") {
+				t.Errorf("%s with key %q: %d %s", path, key, code, body)
+			}
+		}
+		if code, body := get(t, ts.URL+path, "gw-secret"); code != 200 || !strings.Contains(body, "uniquealias") {
+			t.Errorf("%s with the gateway key: %d %s", path, code, body)
+		}
+	}
+	for _, path := range []string{"/", "/healthz"} {
+		code, body := get(t, ts.URL+path, "")
+		if code != 200 || strings.Contains(body, "uniquealias") || strings.Contains(body, "app1") {
+			t.Errorf("%s: %d %s", path, code, body)
+		}
+	}
+	// Monitoring requests are not chat requests: the ring holds only the chat.
+	if r := readStatsWith(t, ts.URL, "gw-secret", 1).Requests[0]; r.Client != "app1" {
+		t.Errorf("request = %+v", r)
+	}
+}
+
+func TestMonitoringOpenByDefault(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "uniquealias", clientsConfig))
+	for _, path := range []string{"/stats", "/metrics", "/", "/healthz"} {
+		for _, key := range []string{"", "wrong-secret", "one-secret", "gw-secret"} {
+			if code, _ := get(t, ts.URL+path, key); code != 200 {
+				t.Errorf("%s with key %q: %d", path, key, code)
+			}
+		}
+	}
+}
+
+// An empty bearer never matches, even if a key variable becomes empty after
+// the checks made at load time.
+func TestEmptyBearerRejected(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "x", protectedConfig))
+	t.Setenv("TEST_GATEWAY_KEY", "")
+	t.Setenv("TEST_CLIENT_KEY1", "")
+	for _, path := range []string{"/v1/models", "/stats", "/metrics"} {
+		req, _ := http.NewRequest("GET", ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer ")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 401 {
+			t.Errorf("%s with an empty bearer: %d", path, res.StatusCode)
+		}
+	}
+	if res, _ := chat(t, ts.URL, "", `{"model":"x"}`); res.StatusCode != 401 {
+		t.Errorf("chat without key: %d", res.StatusCode)
+	}
+}
+
+// The digests stay on the stack. Converting a key longer than 32 bytes to
+// bytes still allocates, as it did before the digests.
+func TestClientForDoesNotAllocate(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	s, _, _ := setup(t, yamlFor("http://up.test", "x", clientsConfig))
+	cfg := s.Config()
+	key := strings.Repeat("k", 32)
+	if n := testing.AllocsPerRun(100, func() { s.clientFor(key, cfg) }); n != 0 {
+		t.Errorf("clientFor allocates %v times", n)
+	}
+}
+
+// A refused monitoring request does not wait for a body still on its way.
+func TestMonitoringRefusalDoesNotWaitForBody(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor("http://up.test", "x",
+		"server: {api_key_env: TEST_GATEWAY_KEY, protect_monitoring: true, body_timeout: 1500ms}"))
+	res, body, conn, d := stalledRequest(t, ts.URL, "GET /stats", "wrong")
+	if res.StatusCode != 401 || !strings.Contains(body, "invalid_api_key") {
+		t.Errorf("want 401: %d %s", res.StatusCode, body)
+	}
+	if d > 500*time.Millisecond {
+		t.Errorf("401 after %v", d)
+	}
+	wantClosedWithin(t, conn, 3*time.Second)
 }

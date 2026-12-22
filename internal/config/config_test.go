@@ -144,6 +144,7 @@ func TestParseRejectsInvalidConfig(t *testing.T) {
 		"client without variable": {minimal + "server: {clients: {a: ''}}\n", `client "a": api_key_env`},
 		"clients share variable":  {minimal + "server: {clients: {a: K, b: K}}\n", "clients a and b use the same variable K"},
 		"client uses gateway var": {minimal + "server: {api_key_env: K, clients: {a: K}}\n", "client a uses server.api_key_env K"},
+		"protect without key":     {minimal + "server: {protect_monitoring: true, clients: {a: K1}}\n", "server.protect_monitoring needs server.api_key_env"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -246,5 +247,16 @@ func TestParseClients(t *testing.T) {
 	c, err = Parse([]byte(minimal))
 	if err != nil || c.Server.KeysRequired() {
 		t.Errorf("no keys: %v %v", c, err)
+	}
+}
+
+func TestParseProtectMonitoring(t *testing.T) {
+	c, err := Parse([]byte(minimal))
+	if err != nil || c.Server.ProtectMonitoring {
+		t.Errorf("default: %v %v", c, err)
+	}
+	c, err = Parse([]byte(minimal + "server: {api_key_env: GW, protect_monitoring: true}\n"))
+	if err != nil || !c.Server.ProtectMonitoring {
+		t.Errorf("enabled: %v %v", c, err)
 	}
 }

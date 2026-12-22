@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
@@ -99,7 +100,8 @@ func (s *Server) Config() *config.Config { return s.cfg.Load() }
 // when it ends. A nil l turns it off.
 func (s *Server) SetAccessLog(l *slog.Logger) { s.access.Store(l) }
 
-// Handler returns the routes. Only /v1/ is protected by the gateway key.
+// Handler returns the routes. /v1/ needs a key when one is configured;
+// /stats and /metrics need the gateway key with server.protect_monitoring.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.track(s.auth(s.admitting(s.proxy.Chat))))
@@ -107,11 +109,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
-	mux.HandleFunc("GET /stats", s.stats)
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /stats", s.monitoring(s.stats))
+	mux.HandleFunc("GET /metrics", s.monitoring(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		s.metrics.WritePrometheus(w)
-	})
+	}))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(indexHTML)
@@ -151,19 +153,48 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *config.Conf
 // and without stopping at a match, so that timing tells neither a key nor
 // which client holds it. Reload ensures no two variables hold the same key.
 func (s *Server) clientFor(key string, cfg *config.Config) (name string, ok bool) {
-	k := []byte(key)
+	presented := sha256.Sum256([]byte(key))
 	found := 0
 	if env := cfg.Server.APIKeyEnv; env != "" {
-		found |= subtle.ConstantTimeCompare(k, []byte(os.Getenv(env)))
+		found |= keyMatch(&presented, os.Getenv(env))
 	}
 	for client, env := range cfg.Server.Clients {
-		match := subtle.ConstantTimeCompare(k, []byte(os.Getenv(env)))
+		match := keyMatch(&presented, os.Getenv(env))
 		found |= match
 		if match == 1 {
 			name = client
 		}
 	}
 	return name, found == 1
+}
+
+// monitoring lets a request reach next only with the gateway key, when
+// server.protect_monitoring is set: a client key is refused too. These are
+// not chat requests, so they are not recorded.
+func (s *Server) monitoring(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if cfg := s.Config(); cfg.Server.ProtectMonitoring {
+			key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			presented := sha256.Sum256([]byte(key))
+			if keyMatch(&presented, os.Getenv(cfg.Server.APIKeyEnv)) != 1 || !ok {
+				skipBody(w, r, cfg)
+				proxy.WriteError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid gateway key")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+// keyMatch returns 1 if presented is the digest of configured, 0 otherwise. It
+// compares digests, so the time taken tells nothing of the key's length. An
+// empty configured key matches nothing: an empty presented key never passes.
+func keyMatch(presented *[sha256.Size]byte, configured string) int {
+	if configured == "" {
+		return 0
+	}
+	want := sha256.Sum256([]byte(configured))
+	return subtle.ConstantTimeCompare(presented[:], want[:])
 }
 
 // skipBody readies the refusal of a request whose body is not read, so that a

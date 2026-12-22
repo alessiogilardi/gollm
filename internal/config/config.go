@@ -59,6 +59,8 @@ type Server struct {
 	// Clients maps a client name to the variable holding that client's key.
 	// Its requests carry the name. The gateway key, if any, stays valid.
 	Clients map[string]string `yaml:"clients"`
+	// ProtectMonitoring makes /stats and /metrics accept only the gateway key.
+	ProtectMonitoring bool `yaml:"protect_monitoring"`
 }
 
 // KeysRequired says whether the API needs a key: the gateway's or a client's.
@@ -234,6 +236,9 @@ func (c *Config) validate() error {
 	}
 	if err := c.Server.validateClients(); err != nil {
 		return err
+	}
+	if c.Server.ProtectMonitoring && c.Server.APIKeyEnv == "" {
+		return errors.New("server.protect_monitoring needs server.api_key_env")
 	}
 	if err := c.Timeouts.validate(); err != nil {
 		return err
