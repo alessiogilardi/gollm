@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"mime"
 	"net/http"
 	"os"
 	"strconv"
@@ -22,9 +23,21 @@ import (
 	"github.com/alessiogilardi/gollm/internal/router"
 )
 
-const bufferSize = 8 << 10
+const (
+	bufferSize = 8 << 10
+	// maxHeldBytes bounds what is held back while a stream has sent only
+	// comments and blank lines: the first data line must start within it.
+	maxHeldBytes = 64 << 10
+)
 
-var errHeaderTimeout = errors.New("timeout waiting for response headers")
+var (
+	errHeaderTimeout    = errors.New("timeout waiting for response headers")
+	errFirstDataTimeout = errors.New("timeout waiting for the first data")
+	errIdleTimeout      = errors.New("idle timeout")
+)
+
+// errorBodyTimeout bounds the draining of an error body. Tests shorten it.
+var errorBodyTimeout = 2 * time.Second
 
 // Proxy forwards requests. It is safe for concurrent use.
 type Proxy struct {
@@ -126,11 +139,12 @@ type failure struct {
 	retryAfter time.Duration // from the Retry-After header, 0 if absent
 }
 
-// response is a usable upstream response, whose first chunk is already read.
+// response is a usable upstream response, whose first data is already read.
 type response struct {
 	*http.Response
 	first  []byte
 	eof    bool // the body ended with the first chunk
+	ctx    context.Context
 	cancel context.CancelCauseFunc
 }
 
@@ -168,8 +182,8 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		return nil, fail
 	}
 
-	// The timer covers only the wait for the headers: it is stopped as soon as
-	// they arrive, so the body can then take as long as it needs.
+	// This timer covers only the wait for the headers: it is stopped as soon as
+	// they arrive. The wait for the first data has its own, below.
 	timeout := cfg.Timeouts.Header
 	if req.stream {
 		timeout = cfg.Timeouts.StreamHeader
@@ -186,44 +200,167 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		}
 		res, err = p.client.Do(out)
 	}
-	if !timer.Stop() || err != nil {
+	stopped := timer.Stop()
+	if !stopped || err != nil {
 		if res != nil {
 			res.Body.Close()
 		}
-		if errors.Is(context.Cause(ctx), errHeaderTimeout) {
-			fail.reason, fail.timeout = errHeaderTimeout.Error(), true
-		} else {
-			fail.reason = "network error: " + err.Error()
-		}
+		fail.reason, fail.timeout = headerFailure(stopped, err, context.Cause(ctx))
 		cancel(nil)
 		return nil, fail
 	}
 
-	result := &response{Response: res, cancel: cancel}
+	result := &response{Response: res, ctx: ctx, cancel: cancel}
 	if retriable(res.StatusCode) {
 		fail.status, fail.reason = res.StatusCode, strconv.Itoa(res.StatusCode)
 		fail.retryAfter = retryAfter(res.Header.Get("Retry-After"))
 		// Drain a little so the connection can be reused. The body is not
 		// kept: provider errors may contain account details.
+		// A provider that stops in the middle of it must not hold up the
+		// failover: cancelling closes the connection.
+		drain := time.AfterFunc(errorBodyTimeout, func() { cancel(nil) })
 		io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+		drain.Stop()
 		result.close()
 		return nil, fail
 	}
 
-	// Read the first chunk before anything is sent to the client: if the
-	// connection breaks here, the next target can still be tried.
+	// Read up to the first data before anything is sent to the client: if the
+	// provider breaks or stays silent here, the next target can still be tried.
+	// In a stream, comments and blank lines are not data: they are held back.
+	// The rule follows the type of the response, not what the client asked, and
+	// an error status goes back to the client from its first byte.
+	ok := res.StatusCode/100 == 2
+	events := ok && isSSE(res.Header)
+	timer = time.AfterFunc(cfg.Timeouts.FirstData, func() { cancel(errFirstDataTimeout) })
 	buf := make([]byte, bufferSize)
-	n := 0
-	for n == 0 && err == nil {
-		n, err = res.Body.Read(buf)
+	n, found, limit := 0, false, false
+	var scan sseScan
+	for {
+		var m int
+		m, err = res.Body.Read(buf[n:])
+		n += m
+		if !events {
+			found = n > 0
+		} else {
+			// The limit is on where the first data line starts, so the outcome
+			// does not depend on how the bytes were split into reads. Past the
+			// limit, only an incomplete line that started within it and may
+			// still turn out to be "data:" is worth waiting for.
+			i := scan.next(buf[:n])
+			found = i >= 0 && i <= maxHeldBytes
+			limit = !found && (i >= 0 || n > maxHeldBytes && !maybeData(buf[scan.line:n], scan.line))
+		}
+		if found || limit || err != nil {
+			break
+		}
+		if n == len(buf) {
+			buf = append(buf, make([]byte, min(n, maxHeldBytes+bufferSize-n))...)
+		}
 	}
-	if n == 0 && !errors.Is(err, io.EOF) {
-		result.close()
+
+	switch {
+	case !timer.Stop():
+		// As for the headers: once the timer has fired the request is
+		// cancelled, even if some data arrived in the meantime.
+		fail.reason, fail.timeout = errFirstDataTimeout.Error(), true
+	case found:
+	case limit:
+		fail.reason = "no data before limit"
+	case !errors.Is(err, io.EOF):
 		fail.reason = "connection lost before the first byte: " + err.Error()
+	case ok:
+		// The status keeps the target out of the cooldown.
+		fail.status, fail.reason = res.StatusCode, "no data before end"
+	}
+	if fail.reason != "" {
+		result.close()
 		return nil, fail
 	}
 	result.first, result.eof = buf[:n], errors.Is(err, io.EOF)
 	return result, nil
+}
+
+// isSSE reports whether the response is a stream of server-sent events. Media
+// types are case-insensitive and "text/event-stream-extra" is another type.
+func isSSE(h http.Header) bool {
+	v := h.Get("Content-Type")
+	media, _, err := mime.ParseMediaType(v)
+	if err != nil {
+		media, _, _ = strings.Cut(v, ";")
+		media = strings.TrimSpace(media)
+	}
+	return strings.EqualFold(media, "text/event-stream")
+}
+
+// bom is the UTF-8 byte order mark, which SSE allows at the start of a stream.
+var bom = []byte("\uFEFF")
+
+var dataField = []byte("data:")
+
+// sseScan finds the first "data:" line of a stream that arrives in reads.
+// Each byte is looked at once, apart from the first few of a line, which are
+// looked at again while they could still be the start of "data:".
+type sseScan struct {
+	line    int  // start of the last incomplete line
+	pos     int  // bytes before pos have been examined
+	notData bool // the line at line is known not to be a "data:" line
+}
+
+// next returns the offset of the first "data:" line in b, the stream so far,
+// or -1. Each call gets the bytes of the previous one plus those just read.
+// In SSE a line ends at CR, LF or CRLF, and a BOM may open the stream.
+func (s *sseScan) next(b []byte) int {
+	for {
+		if !s.notData {
+			start, rest := s.line, b[s.line:]
+			if start == 0 {
+				if len(rest) < len(bom) && bytes.HasPrefix(bom, rest) {
+					return -1 // maybe the start of a BOM
+				}
+				if bytes.HasPrefix(rest, bom) {
+					start, rest = len(bom), rest[len(bom):]
+				}
+			}
+			if bytes.HasPrefix(rest, dataField) {
+				return start
+			}
+			if bytes.HasPrefix(dataField, rest) {
+				return -1 // too short to tell, and without a line end
+			}
+			s.notData, s.pos = true, max(s.pos, start)
+		}
+		j := bytes.IndexAny(b[s.pos:], "\r\n")
+		if j < 0 {
+			s.pos = len(b)
+			return -1
+		}
+		s.line = s.pos + j + 1
+		s.pos, s.notData = s.line, false
+	}
+}
+
+// maybeData reports whether the incomplete line b, which starts at offset
+// line of the stream, starts within maxHeldBytes and may still become a
+// "data:" line.
+func maybeData(b []byte, line int) bool {
+	if line == 0 {
+		b = bytes.TrimPrefix(b, bom)
+	}
+	return line <= maxHeldBytes && bytes.HasPrefix(dataField, b)
+}
+
+// headerFailure classifies a failure of the wait for the headers. The timer
+// may fire after the response has arrived but before it is stopped: then
+// stopped is false and the attempt is a timeout even though err is nil.
+func headerFailure(stopped bool, err error, cause error) (reason string, timeout bool) {
+	if !stopped || errors.Is(cause, errHeaderTimeout) {
+		return errHeaderTimeout.Error(), true
+	}
+	if err == nil {
+		return "network error: unknown", false
+	}
+	return "network error: " + err.Error(), false
 }
 
 // buildBody sets the real model name and, if asked, stream_options.
@@ -259,12 +396,21 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	}
 	w.WriteHeader(res.StatusCode)
 
-	// The content is never parsed: only the last bytes are kept, for "usage".
+	// Only the last bytes are kept and parsed, for "usage" and for errors.
 	var tail tailBuffer
 	flusher := http.NewResponseController(w)
 	chunk, eof := res.first, res.eof
 	buf := make([]byte, bufferSize)
 	var upstreamErr error
+	// The idle timer runs only during the reads: the time spent writing to a
+	// slow client must not look like silence of the provider.
+	idle := cfg.Timeouts.Idle
+	var timer *time.Timer
+	if idle > 0 {
+		timer = time.AfterFunc(idle, func() { res.cancel(errIdleTimeout) })
+		timer.Stop()
+		defer timer.Stop()
+	}
 	for {
 		if len(chunk) > 0 {
 			tail.add(chunk)
@@ -279,7 +425,13 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		if eof {
 			break
 		}
+		if timer != nil {
+			timer.Reset(idle)
+		}
 		n, err := res.Body.Read(buf)
+		if timer != nil {
+			timer.Stop()
+		}
 		chunk = buf[:n]
 		if errors.Is(err, io.EOF) {
 			eof = true
@@ -294,12 +446,22 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	attempt.Latency = time.Since(attempt.Time)
 	if upstreamErr != nil && r.Context().Err() == nil {
 		attempt.Error = "stream interrupted"
+		if errors.Is(context.Cause(res.ctx), errIdleTimeout) {
+			attempt.Error = errIdleTimeout.Error()
+		}
 		p.cooldown(cfg, target, &failure{})
 		p.metrics.Record(attempt)
 		slog.Warn("upstream stream interrupted", "provider", target.Provider, "model", target.Model, "error", upstreamErr)
 		// Abort the connection, so the client does not take a truncated
 		// answer for a complete one.
 		panic(http.ErrAbortHandler)
+	}
+	// An error inside a successful answer: it was forwarded as it is, so the
+	// connection ends normally, but the attempt failed.
+	if res.StatusCode < 300 && tail.streamError(isSSE(res.Header), !tail.trimmed) {
+		attempt.Error = "upstream stream error"
+		p.cooldown(cfg, target, &failure{})
+		slog.Warn("upstream stream error", "provider", target.Provider, "model", target.Model)
 	}
 	p.metrics.Record(attempt)
 }

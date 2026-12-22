@@ -38,11 +38,13 @@ type Server struct {
 	MaxBodyBytes int64  `yaml:"max_body_bytes"`
 }
 
-// Timeouts bound the wait for the response headers only, never the whole
+// Timeouts bound each phase of the wait for a provider, never the whole
 // response: a total timeout would cut long streams.
 type Timeouts struct {
 	StreamHeader time.Duration `yaml:"stream_header"`
 	Header       time.Duration `yaml:"header"`
+	FirstData    time.Duration `yaml:"first_data"` // from the headers to the first data
+	Idle         time.Duration `yaml:"idle"`       // silence while relaying; 0 disables
 }
 
 // Cooldown says for how long a failing target is skipped.
@@ -93,7 +95,7 @@ func Parse(data []byte) (*Config, error) {
 	// file overwrite them and an explicit 0 stays distinguishable.
 	c := &Config{
 		Server:   Server{MaxBodyBytes: 10 << 20},
-		Timeouts: Timeouts{StreamHeader: 30 * time.Second, Header: 120 * time.Second},
+		Timeouts: Timeouts{StreamHeader: 30 * time.Second, Header: 120 * time.Second, FirstData: 30 * time.Second},
 		Cooldown: Cooldown{RateLimit: time.Minute, Error: 15 * time.Second},
 	}
 	// Unknown fields are errors: a typo must not be silently ignored.
@@ -111,8 +113,11 @@ func (c *Config) validate() error {
 	if c.Server.MaxBodyBytes <= 0 {
 		return errors.New("server.max_body_bytes must be positive")
 	}
-	if c.Timeouts.Header <= 0 || c.Timeouts.StreamHeader <= 0 {
+	if c.Timeouts.Header <= 0 || c.Timeouts.StreamHeader <= 0 || c.Timeouts.FirstData <= 0 {
 		return errors.New("every timeout must be positive")
+	}
+	if c.Timeouts.Idle < 0 {
+		return errors.New("timeouts.idle cannot be negative")
 	}
 	if c.Cooldown.RateLimit < 0 || c.Cooldown.Error < 0 {
 		return errors.New("cooldown durations cannot be negative")

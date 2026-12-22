@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -372,6 +374,620 @@ func TestInvalidRequests(t *testing.T) {
 	} {
 		if res, b := g.post(t, body); res.StatusCode != want {
 			t.Errorf("%s -> %d %s", body, res.StatusCode, b)
+		}
+	}
+}
+
+func TestHeaderFailure(t *testing.T) {
+	for _, c := range []struct {
+		stopped     bool
+		err, cause  error
+		wantTimeout bool
+	}{
+		{false, nil, nil, true}, // timer fired, response arrived, cancel not run yet
+		{false, nil, errHeaderTimeout, true},
+		{false, errors.New("x"), errHeaderTimeout, true},
+		{true, errors.New("refused"), nil, false},
+	} {
+		reason, timeout := headerFailure(c.stopped, c.err, c.cause)
+		if timeout != c.wantTimeout || reason == "" {
+			t.Errorf("%+v -> %q %v", c, reason, timeout)
+		}
+	}
+}
+
+func TestIsSSE(t *testing.T) {
+	for in, want := range map[string]bool{
+		"text/event-stream": true, "Text/Event-Stream": true, "text/event-stream; charset=utf-8": true,
+		"TEXT/EVENT-STREAM;charset=utf-8": true, " text/event-stream ;x": true, "text/event-stream; =bad": true,
+		"text/event-stream-extra": false, "application/json": false, "": false,
+	} {
+		if isSSE(http.Header{"Content-Type": {in}}) != want {
+			t.Errorf("%q: want %v", in, want)
+		}
+	}
+}
+
+// scanAll feeds in to an sseScan in reads of size bytes and returns what the
+// first read that finds data returns, or -1.
+func scanAll(in string, size int) int {
+	var s sseScan
+	for n := min(size, len(in)); ; n = min(n+size, len(in)) {
+		if i := s.next([]byte(in[:n])); i >= 0 || n == len(in) {
+			return i
+		}
+	}
+}
+
+func TestSSEScan(t *testing.T) {
+	for in, want := range map[string]int{
+		"": -1, ": ping\n\n": -1, "\n\r\n": -1, "data: {}\n": 0,
+		": ping\n\ndata: x\n": 8, "da": -1, "event: x\ndata: y\n": 9,
+		": hb\rdata: x": 5, ": hb\r\ndata: x": 6, "\uFEFFdata: x": 3, "\uFEFF: c\ndata: x": 7,
+		"\uFEFF: c\r\ndata: x": 8, "\uFEFF": -1, "\uFEFFda": -1,
+		// A BOM is ignored only at the start of the stream.
+		": c\n\uFEFFdata: x": -1, ": c\r\uFEFFdata: x": -1,
+	} {
+		for _, size := range []int{len(in) + 1, 1, 2, 3} {
+			if got := scanAll(in, size); got != want {
+				t.Errorf("%q in reads of %d: %d, want %d", in, size, got, want)
+			}
+		}
+	}
+}
+
+// Each byte is examined once: a long comment that arrives one byte at a time
+// must not be scanned again at every read. The bytes already passed are
+// overwritten with data lines, which a second look would find.
+func TestSSEScanReadsEachByteOnce(t *testing.T) {
+	const poison = "\ndata:"
+	b := []byte(": ")
+	var s sseScan
+	for i := range 4 << 10 {
+		if s.next(b) >= 0 {
+			t.Fatalf("after %d bytes: data found in bytes already examined", len(b))
+		}
+		if len(b) > len(dataField) {
+			b[len(b)-1] = poison[i%len(poison)]
+		}
+		b = append(b, '.')
+	}
+}
+
+// SSE data after a BOM or a bare CR, also split across reads.
+func TestHasDataLineStarts(t *testing.T) {
+	for _, parts := range [][]string{
+		{"\uFEFFdata: x\n\n"},
+		{"\xEF\xBB", "\xBFdata: x\n\n"},
+		{": hb\rdata: x\n\n"},
+		{": hb\r", "data: x\n\n"},
+		{": hb\r", "\ndata: x\n\n"},
+	} {
+		u := fake(t, sse(func(w io.Writer, flush func(), _ *http.Request) {
+			for i, p := range parts {
+				if i > 0 {
+					time.Sleep(10 * time.Millisecond)
+				}
+				io.WriteString(w, p)
+				flush()
+			}
+		}))
+		g := start(t, shortFirstData, false, u)
+		want := strings.Join(parts, "")
+		if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != want {
+			t.Errorf("%q: %d %q", parts, res.StatusCode, body)
+		}
+	}
+}
+
+// sse sends the headers of a stream and then lets h write the events.
+func sse(h func(w io.Writer, flush func(), r *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		flush := w.(http.Flusher).Flush
+		flush()
+		h(w, flush, r)
+	}
+}
+
+// failsOver checks that a streaming request is answered by the second target
+// and that the first attempt was recorded with the given reason.
+func failsOver(t *testing.T, extra string, first http.HandlerFunc, reason string) *gateway {
+	t.Helper()
+	second := fake(t, status(200, okBody))
+	g := start(t, extra, true, fake(t, first), second)
+	res, body := g.post(t, streamReq)
+	if res.StatusCode != 200 || body != okBody {
+		t.Fatalf("%d %.200q", res.StatusCode, body)
+	}
+	for _, a := range g.reg.Snapshot().Recent {
+		if a.Provider == "p0" {
+			if a.Error != reason {
+				t.Errorf("error = %q, want %q", a.Error, reason)
+			}
+			return g
+		}
+	}
+	t.Error("the failed attempt was not recorded")
+	return g
+}
+
+var firstTarget = config.Target{Provider: "p0", Model: "real0"}
+
+const shortFirstData = "timeouts: {first_data: 200ms}\n"
+
+func TestFirstDataTimeoutFailsOver(t *testing.T) {
+	g := failsOver(t, shortFirstData, sse(func(_ io.Writer, _ func(), r *http.Request) {
+		<-r.Context().Done()
+	}), "timeout waiting for the first data")
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("a timeout must cool the target down")
+	}
+}
+
+func TestFirstDataIgnoresCommentsAndBlankLines(t *testing.T) {
+	failsOver(t, shortFirstData, sse(func(w io.Writer, flush func(), r *http.Request) {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-tick.C:
+				io.WriteString(w, ": ping\n\n\r\n")
+				flush()
+			}
+		}
+	}), "timeout waiting for the first data")
+}
+
+func TestFirstDataTimeoutWithoutFailover(t *testing.T) {
+	u := fake(t, sse(func(_ io.Writer, _ func(), r *http.Request) { <-r.Context().Done() }))
+	g := start(t, shortFirstData, false, u)
+	if res, body := g.post(t, streamReq); res.StatusCode != 504 {
+		t.Errorf("%d %s", res.StatusCode, body)
+	}
+}
+
+func TestHeldCommentsAreForwarded(t *testing.T) {
+	first := fake(t, sse(func(w io.Writer, flush func(), _ *http.Request) {
+		io.WriteString(w, ": a\n\n")
+		flush()
+		time.Sleep(10 * time.Millisecond)
+		io.WriteString(w, "data: x\n\ndata: [DONE]\n\n")
+	}))
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, first, second)
+	res, body := g.post(t, streamReq)
+	if res.StatusCode != 200 || body != ": a\n\ndata: x\n\ndata: [DONE]\n\n" || second.calls.Load() != 0 {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+}
+
+func TestHeldCommentsLimit(t *testing.T) {
+	g := failsOver(t, "", sse(func(w io.Writer, flush func(), r *http.Request) {
+		line := ": " + strings.Repeat(".", 1021) + "\n"
+		for range 70 {
+			io.WriteString(w, line)
+		}
+		flush()
+		<-r.Context().Done()
+	}), "no data before limit")
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("a flood of comments must cool the target down")
+	}
+}
+
+// The hold limit depends on where the first data line starts, not on how the
+// bytes are split into reads: the preamble may be up to maxHeldBytes long.
+func TestHeldCommentsLimitByPosition(t *testing.T) {
+	comment := ": " + strings.Repeat(".", 1021) + "\n" // 1 KiB
+	for lines, served := range map[int]bool{64: true, 66: false} {
+		preamble := strings.Repeat(comment, lines)
+		for _, parts := range [][]string{{preamble + "data: x\n\n"}, {preamble, "data: x\n\n"}, {preamble, "d", "ata: x\n\n"}} {
+			first := fake(t, sse(func(w io.Writer, flush func(), _ *http.Request) {
+				for i, p := range parts {
+					if i > 0 {
+						time.Sleep(10 * time.Millisecond)
+					}
+					io.WriteString(w, p)
+					flush()
+				}
+			}))
+			second := fake(t, status(200, okBody))
+			g := start(t, "", true, first, second)
+			res, body := g.post(t, streamReq)
+			if got := second.calls.Load() == 0; res.StatusCode != 200 || got != served {
+				t.Errorf("%d KiB in %d writes: %d, served by the first = %v", lines, len(parts), res.StatusCode, got)
+				continue
+			}
+			if served && body != strings.Join(parts, "") {
+				t.Errorf("%d KiB in %d writes: body of %d bytes", lines, len(parts), len(body))
+			}
+			if !served {
+				for _, a := range g.reg.Snapshot().Recent {
+					if a.Provider == "p0" && a.Error != "no data before limit" {
+						t.Errorf("%d KiB in %d writes: error = %q", lines, len(parts), a.Error)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A line that has gone past the limit without being data rules out any data
+// line within it: there is no need to wait for more bytes.
+func TestHeldCommentsLimitWithoutLookahead(t *testing.T) {
+	comment := ": " + strings.Repeat(".", maxHeldBytes-1) // 1 byte past the limit, unterminated
+	for _, stall := range []bool{false, true} {
+		g := failsOver(t, shortFirstData, sse(func(w io.Writer, flush func(), r *http.Request) {
+			io.WriteString(w, comment)
+			flush()
+			if stall {
+				<-r.Context().Done()
+			}
+		}), "no data before limit")
+		if g.rt.Remaining(firstTarget) == 0 {
+			t.Errorf("stall %v: the target must be cooled down", stall)
+		}
+	}
+}
+
+// Comments below the limit, in several reads, must all reach the client.
+func TestManyHeldCommentsAreForwarded(t *testing.T) {
+	want := strings.Repeat(": "+strings.Repeat(".", 1021)+"\n", 60) + "data: x\n\n"
+	u := fake(t, sse(func(w io.Writer, _ func(), _ *http.Request) { io.WriteString(w, want) }))
+	g := start(t, "", false, u)
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != want {
+		t.Errorf("%d, %d bytes, want %d", res.StatusCode, len(body), len(want))
+	}
+}
+
+func TestHasDataAcrossReads(t *testing.T) {
+	u := fake(t, sse(func(w io.Writer, flush func(), _ *http.Request) {
+		io.WriteString(w, "da")
+		flush()
+		time.Sleep(10 * time.Millisecond)
+		io.WriteString(w, "ta: x\n\n")
+	}))
+	g := start(t, "", false, u)
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != "data: x\n\n" {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+}
+
+func TestEmptyBodyFailsOver(t *testing.T) {
+	g := failsOver(t, "", status(200, ""), "no data before end")
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("an empty answer must not cool the target down")
+	}
+}
+
+func TestOnlyCommentsThenEOFFailsOver(t *testing.T) {
+	g := failsOver(t, "", sse(func(w io.Writer, _ func(), _ *http.Request) {
+		io.WriteString(w, ": a\n\n")
+	}), "no data before end")
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("an empty answer must not cool the target down")
+	}
+}
+
+// The rule follows the type of the response, not the "stream" of the request.
+func TestFirstDataFollowsResponseType(t *testing.T) {
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, fake(t, status(200, okBody)), second)
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 || body != okBody || second.calls.Load() != 0 {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+}
+
+func TestNonRetriableStatusIsForwarded(t *testing.T) {
+	for _, body := range []string{`{"error":{}}`, ""} {
+		first := fake(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(400)
+			io.WriteString(w, body)
+		})
+		second := fake(t, status(200, okBody))
+		g := start(t, "", true, first, second)
+		if res, got := g.post(t, streamReq); res.StatusCode != 400 || got != body || second.calls.Load() != 0 {
+			t.Errorf("%d %q", res.StatusCode, got)
+		}
+	}
+}
+
+const shortIdle = "timeouts: {idle: 50ms}\n"
+
+func TestIdleTimeoutCutsSilentStream(t *testing.T) {
+	u := fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, "data: a\n\n")
+		flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	g := start(t, shortIdle, false, u)
+	client := &http.Client{Timeout: 3 * time.Second}
+	res, err := client.Post(g.URL, "application/json", strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if _, err := io.ReadAll(res.Body); err == nil {
+		t.Error("the client must see that the stream was truncated")
+	}
+	g.Close()
+	if got := g.reg.Snapshot().Recent[0].Error; got != "idle timeout" {
+		t.Errorf("error = %q, want %q", got, "idle timeout")
+	}
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("an idle stream must cool the target down")
+	}
+}
+
+func TestIdleKeepsRegularStream(t *testing.T) {
+	const event = "data: a\n\n"
+	u := fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		for range 15 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			io.WriteString(w, event)
+			flush()
+		}
+	}))
+	// A wide margin over the gap, for busy machines; the whole stream still
+	// lasts longer than the limit, so the timer must restart at each read.
+	g := start(t, "timeouts: {idle: 200ms}\n", false, u)
+	res, body := g.post(t, streamReq)
+	if res.StatusCode != 200 || body != strings.Repeat(event, 15) {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+	g.Close()
+	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
+		t.Errorf("error = %q", got)
+	}
+}
+
+// slowWriter delays every write, like a client that drains slowly. Unlike a
+// real slow client, it does not depend on the size of the socket buffers.
+type slowWriter struct {
+	http.ResponseWriter
+	delay time.Duration
+}
+
+func (w slowWriter) Write(b []byte) (int, error) {
+	time.Sleep(w.delay)
+	return w.ResponseWriter.Write(b)
+}
+
+func (w slowWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// The time spent writing to a slow client is not silence of the provider.
+func TestIdleIgnoresSlowClient(t *testing.T) {
+	// Several times the read buffer, so that there are reads after slow writes.
+	want := strings.Repeat("data: "+strings.Repeat("a", 8<<10-8)+"\n\n", 10)
+	u := fake(t, sse(func(w io.Writer, _ func(), _ *http.Request) { io.WriteString(w, want) }))
+	g := start(t, shortIdle, false, u)
+	h := g.Config.Handler
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(slowWriter{ResponseWriter: w, delay: 100 * time.Millisecond}, r)
+	}))
+	defer slow.Close()
+
+	res, err := http.Post(slow.URL, "application/json", strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil || string(body) != want {
+		t.Errorf("%d bytes, want %d: %v", len(body), len(want), err)
+	}
+	slow.Close() // waits for the handler, which records after the stream ends
+	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
+		t.Errorf("error = %q", got)
+	}
+}
+
+func TestStuckErrorBodyFailsOver(t *testing.T) {
+	old := errorBodyTimeout
+	errorBodyTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { errorBodyTimeout = old })
+	first := fake(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(429)
+		io.WriteString(w, "{")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	})
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, first, second)
+	client := &http.Client{Timeout: time.Second}
+	res, err := client.Post(g.URL, "application/json", strings.NewReader(req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != 200 || string(body) != okBody {
+		t.Errorf("%d %q %v", res.StatusCode, body, err)
+	}
+}
+
+func TestClientLeavesDuringStream(t *testing.T) {
+	u := fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		end := time.After(2 * time.Second)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-end:
+				return
+			case <-tick.C:
+				io.WriteString(w, "data: a\n\n")
+				flush()
+			}
+		}
+	}))
+	g := start(t, "", true, u)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, g.URL, strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if _, err := res.Body.Read(make([]byte, 64)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	g.Close() // waits for the handler to notice
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("a client leaving must not cool the target down")
+	}
+}
+
+// settledGoroutines waits for the goroutines left by earlier tests to end.
+func settledGoroutines() int {
+	http.DefaultClient.CloseIdleConnections()
+	n := runtime.NumGoroutine()
+	for range 40 {
+		time.Sleep(50 * time.Millisecond)
+		m := runtime.NumGoroutine()
+		if m == n {
+			break
+		}
+		n = m
+	}
+	return n
+}
+
+func TestTimersDoNotLeak(t *testing.T) {
+	before := settledGoroutines()
+	u := fake(t, sse(func(_ io.Writer, _ func(), r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+		}
+	}))
+	g := start(t, "timeouts: {first_data: 5ms}\n", false, u)
+	for range 1000 {
+		if res, body := g.post(t, streamReq); res.StatusCode != 504 {
+			t.Fatalf("%d %s", res.StatusCode, body)
+		}
+	}
+	g.Close()
+	u.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		http.DefaultClient.CloseIdleConnections()
+		n := runtime.NumGoroutine()
+		if n >= before-2 && n <= before+2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines: %d, started with %d", n, before)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+const errorEvent = `data: {"error":{"message":"x"}}` + "\n\n"
+
+func TestStreamError(t *testing.T) {
+	for in, want := range map[string]bool{
+		`data: {"error":{"message":"overloaded","code":502}}` + "\n\n":              true,
+		`data: {"choices":[{"finish_reason":"error"}],"error":{"code":1}}` + "\n\n": true,
+		`data: {"choices":[{"finish_reason":"error"}]}` + "\n\n":                    false,
+		`data: {"error":null}` + "\n\n":                                             false,
+		`data: {"error":"overloaded"}` + "\n\n":                                     false,
+		`data: {"metadata":{"error":{"code":1}}}` + "\n\n":                          false,
+		`data: {"choices":[{"delta":{"content":"the \"error\": {x}"}}]}` + "\n\n":   false,
+		`data:{"error":{}}` + "\r\n\r\n":                                            true,
+		"\uFEFF" + `data: {"error":{}}` + "\n\n":                                    true,
+		`: hb` + "\r" + `data: {"error":{}}` + "\r\r":                               true,
+		`data: {}` + "\r" + `data: {"error":{}}`:                                    true,
+	} {
+		var tb tailBuffer
+		tb.add([]byte(in))
+		if tb.streamError(true, true) != want {
+			t.Errorf("%s", in)
+		}
+	}
+}
+
+func TestStreamErrorIgnoresContent(t *testing.T) {
+	const body = `{"choices":[{"message":{"content":"error: none, \"error\": {}"}}]}`
+	g := start(t, "", false, fake(t, status(200, body)))
+	if _, got := g.post(t, req); got != body {
+		t.Fatalf("body = %s", got)
+	}
+	g.Close() // waits for the handler, which records after the response ends
+	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
+		t.Errorf("error = %q", got)
+	}
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("the target must not be cooled down")
+	}
+}
+
+func TestStreamErrorOutsideWindow(t *testing.T) {
+	var tb tailBuffer
+	tb.add([]byte(errorEvent))
+	event := []byte(`data: {"choices":[{"delta":{"content":"` + strings.Repeat("a", 1000) + `"}}]}` + "\n\n")
+	for n := 0; n < 40<<10; n += len(event) {
+		tb.add(event)
+	}
+	if tb.streamError(true, !tb.trimmed) {
+		t.Error("an error before the kept tail cannot be seen")
+	}
+}
+
+func TestStreamErrorIsRecorded(t *testing.T) {
+	const body = `data: {"choices":[]}` + "\n\n" + errorEvent
+	g := start(t, "", false, fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, `data: {"choices":[]}`+"\n\n")
+		flush()
+		io.WriteString(w, errorEvent)
+	})))
+	// post fails the test if the connection is aborted.
+	if res, got := g.post(t, streamReq); res.StatusCode != 200 || got != body {
+		t.Fatalf("%d %q", res.StatusCode, got)
+	}
+	g.Close()
+	if got := g.reg.Snapshot().Recent[0].Error; got != "upstream stream error" {
+		t.Errorf("error = %q", got)
+	}
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("the target must be cooled down")
+	}
+}
+
+func TestStreamErrorAtBoundary(t *testing.T) {
+	// The trim keeps the last tailSize bytes: here they start exactly at the
+	// error event, or in the middle of a line that looks like one.
+	for before, want := range map[string]bool{"\n": true, "\r": true, "x": false} {
+		var tb tailBuffer
+		tb.add([]byte(strings.Repeat("a", tailSize+100) + before +
+			errorEvent + strings.Repeat("\n", tailSize-len(errorEvent))))
+		if !tb.trimmed || len(tb.b) != tailSize {
+			t.Fatalf("not trimmed: %d", len(tb.b))
+		}
+		if tb.streamError(true, false) != want {
+			t.Errorf("after %q: want %v", before, want)
 		}
 	}
 }

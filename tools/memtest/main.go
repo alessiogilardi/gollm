@@ -1,5 +1,6 @@
 // Command memtest measures the memory of gollmd, idle and with many concurrent
-// streams against a fake upstream. It works on macOS and Linux:
+// requests against a fake upstream, streaming (-mode sse) or not (-mode json).
+// It exits 1 unless every response is complete. It works on macOS and Linux:
 //
 //	go run ./tools/memtest -bin dist/gollmd
 package main
@@ -19,22 +20,51 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 func main() {
+	if !run() {
+		os.Exit(1)
+	}
+}
+
+// run reports whether every response was complete. It returns, rather than
+// exiting, so that its deferred calls stop gollmd first.
+func run() bool {
 	bin := flag.String("bin", "dist/gollmd", "gollmd binary to measure")
 	streams := flag.Int("streams", 50, "concurrent streams")
 	chunks := flag.Int("chunks", 200, "chunks per stream, one every 20ms")
 	size := flag.Int("prompt", 4<<10, "prompt size in bytes")
+	mode := flag.String("mode", "sse", "response mode: sse or json")
+	stderr := flag.Bool("stderr", false, "forward the stderr of gollmd")
 	flag.Parse()
+	if *mode != "sse" && *mode != "json" {
+		log.Fatalf("unknown -mode %q: use sse or json", *mode)
+	}
+	sse := *mode == "sse"
 
+	var active, maxActive atomic.Int32
+	content := strings.Repeat("x", 100)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		for old := maxActive.Load(); n > old && !maxActive.CompareAndSwap(old, n); old = maxActive.Load() {
+		}
 		io.Copy(io.Discard, r.Body)
+		if !sse {
+			time.Sleep(time.Duration(*chunks) * 20 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q}}],`+
+				`"usage":{"prompt_tokens":1,"completion_tokens":%d,"total_tokens":%d}}`,
+				strings.Repeat(content, *chunks), *chunks, *chunks+1)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		for range *chunks {
-			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", strings.Repeat("x", 100))
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", content)
 			w.(http.Flusher).Flush()
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -53,6 +83,9 @@ func main() {
 	}
 
 	cmd := exec.Command(*bin, "--config", cfg, "--listen", "127.0.0.1:0")
+	if *stderr {
+		cmd.Stderr = os.Stderr
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		log.Fatal(err)
@@ -77,8 +110,9 @@ func main() {
 	time.Sleep(time.Second)
 	fmt.Printf("idle:            %6.1f MB\n", rss(cmd.Process.Pid))
 
-	body := fmt.Sprintf(`{"model":"fake/m","stream":true,"messages":[{"role":"user","content":%q}]}`,
-		strings.Repeat("p", *size))
+	body := fmt.Sprintf(`{"model":"fake/m","stream":%t,"messages":[{"role":"user","content":%q}]}`,
+		sse, strings.Repeat("p", *size))
+	var complete atomic.Int32
 	var wg sync.WaitGroup
 	for range *streams {
 		wg.Add(1)
@@ -92,9 +126,21 @@ func main() {
 			}
 			defer res.Body.Close()
 			out, err := io.ReadAll(res.Body)
-			if err != nil || !strings.HasSuffix(string(out), "[DONE]\n\n") {
-				log.Printf("incomplete stream: %d %v", res.StatusCode, err)
+			ok := err == nil && res.StatusCode == http.StatusOK
+			if sse {
+				ok = ok && completeStream(string(out), *chunks)
+			} else {
+				ok = ok && completeJSON(out)
 			}
+			if !ok {
+				what := "response"
+				if sse {
+					what = "stream"
+				}
+				log.Printf("incomplete %s: %d %v", what, res.StatusCode, err)
+				return
+			}
+			complete.Add(1)
 		}()
 	}
 
@@ -112,6 +158,38 @@ func main() {
 	fmt.Printf("%d streams peak: %6.1f MB\n", *streams, peak)
 	time.Sleep(time.Second)
 	fmt.Printf("after:           %6.1f MB\n", rss(cmd.Process.Pid))
+	fmt.Printf("upstream max concurrency: %d\n", maxActive.Load())
+	fmt.Printf("complete: %d/%d\n", complete.Load(), *streams)
+	return int(complete.Load()) == *streams
+}
+
+// completeStream reports whether out is exactly chunks events followed by the
+// [DONE] event.
+func completeStream(out string, chunks int) bool {
+	events, found := strings.CutSuffix(out, "data: [DONE]\n\n")
+	return found && countEvents(events) == chunks
+}
+
+// countEvents returns how many events make up events, or -1 if it is not
+// exactly a sequence of "data: <JSON object>\n\n" events, each on one line.
+func countEvents(events string) int {
+	n := 0
+	for events != "" {
+		line, rest, ok := strings.Cut(events, "\n\n")
+		payload, data := strings.CutPrefix(line, "data: ")
+		if !ok || !data || !strings.HasPrefix(payload, "{") || strings.ContainsAny(payload, "\r\n") ||
+			!json.Valid([]byte(payload)) {
+			return -1
+		}
+		events, n = rest, n+1
+	}
+	return n
+}
+
+// completeJSON reports whether out is a JSON object with choices.
+func completeJSON(out []byte) bool {
+	var res struct{ Choices []json.RawMessage }
+	return json.Unmarshal(out, &res) == nil && len(res.Choices) > 0
 }
 
 // rss returns the resident set size in MB (1 MB = 1024 KB), as ps reports it.

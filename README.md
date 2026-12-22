@@ -91,12 +91,26 @@ aliases:
 | `server.max_body_bytes` | 10 MiB | Oltre questa soglia risponde 413. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
+| `timeouts.first_data` | `30s` | Attesa dopo gli header fino al primo dato: in una risposta SSE (`text/event-stream`) il primo evento `data:`, altrimenti il primo byte del corpo, anche nelle risposte non in streaming. Deve essere positivo. |
+| `timeouts.idle` | `0s` (spento) | Silenzio massimo del provider fra due letture durante l'inoltro. Il tempo speso a scrivere al client non conta. Non può essere negativo. |
 | `cooldown.rate_limit` | `60s` | Dopo un 429 senza `Retry-After`. |
-| `cooldown.error` | `15s` | Dopo errore di rete, timeout o 5xx. `0s` lo disattiva. |
+| `cooldown.error` | `15s` | Dopo errore di rete, timeout (compreso `idle timeout`), 5xx, un errore dentro una risposta 200 (`upstream stream error`) o `no data before limit`. `0s` lo disattiva. |
 | `providers.*.include_usage` | `false` | Aggiunge `stream_options.include_usage` alle richieste in streaming. |
 
 I campi sconosciuti sono un errore, così un refuso non passa inosservato. I nomi di alias e
 provider non possono contenere `/`.
+
+> **Attenzione, cambio di comportamento:** `first_data` è attivo di default a 30s. Un provider che
+> invia subito gli header e il primo token dopo più di 30 secondi prima funzionava, ora il
+> tentativo fallisce (con failover, se configurato). Vale anche per le risposte non in streaming,
+> dove conta il primo byte del corpo: un modello lento a generare una risposta intera ricade qui.
+> Per quei modelli alza il valore.
+
+Nelle risposte SSE i commenti e le righe vuote non sono dati: il gateway li trattiene, fino a
+64 KiB, e li inoltra insieme al primo evento. Oltre il limite il tentativo fallisce con causa
+`no data before limit`. Una risposta 2xx che finisce senza dati fallisce con causa
+`no data before end`: si passa alla destinazione successiva, senza cooldown. Come prevede SSE,
+una riga finisce con LF, CR o CRLF, e un BOM UTF-8 all'inizio dello stream viene ignorato.
 
 ### Strategia e failover
 
@@ -107,8 +121,8 @@ provider non possono contenere `/`.
 
 Con `failover: true`, se tutte le destinazioni sono in cooldown vengono riprovate comunque.
 
-- **Si passa alla successiva** con errore di rete, timeout, 401, 403, 404, 408, 429, 5xx e
-  chiave mancante.
+- **Si passa alla successiva** con errore di rete, timeout (degli header o del primo dato),
+  401, 403, 404, 408, 429, 5xx, risposta 2xx senza dati e chiave mancante.
 - **Gli altri stati** (400 in particolare) tornano al client così come arrivano. Anche il `402`
   (credito esaurito, usato da OpenRouter) rientra in questo caso e **non** fa scattare il failover.
 - **Se falliscono tutti**, il client riceve `429` con `Retry-After` se erano tutti 429, `504` se
@@ -211,6 +225,16 @@ GOOS=linux GOARCH=arm64 go build -o dist/memtest ./tools/memtest   # poi copialo
 ./memtest -bin /usr/local/bin/gollmd
 ```
 
+`memtest` misura anche le risposte non in streaming (`-mode json`, il default è `sse`) ed esce con
+codice 1 se non tutte le risposte sono complete.
+
+`tools/loadtest` misura richieste/s, latenze e ritardo aggiunto dal gateway rispetto
+all'accesso diretto a un finto upstream: `go run ./tools/loadtest -bin dist/gollmd`. Le opzioni
+le elenca `go run ./tools/loadtest -h`; il significato dei risultati è nel commento in testa a
+`tools/loadtest/main.go`. Esce con codice 1 se una risposta è incompleta e, negli scenari `fail429` e
+`timeout`, se una richiesta al gateway non è passata prima dal provider che fallisce. I valori di
+partenza sono in [`docs/misure/baseline.md`](docs/misure/baseline.md).
+
 ## Sviluppo
 
 Il [piano di miglioramento](docs/obiettivi.md) descrive gli obiettivi di prestazioni e funzionalità, le priorità e le prove di accettazione.
@@ -287,13 +311,25 @@ leggibilità valgono una dipendenza. È il modulo mantenuto dall'organizzazione 
 `model` (ed eventualmente `stream_options`). I parametri nuovi delle API passano senza
 aggiornare il gateway.
 
-**Timeout solo sugli header.** Un timeout totale troncherebbe gli stream lunghi.
+**Timeout per fase.** Un timeout totale troncherebbe gli stream lunghi, quindi ogni attesa ha il
+suo limite: gli header (`header`, `stream_header`), il primo dato (`first_data`) e il silenzio
+durante l'inoltro (`idle`). La lettura dei corpi di errore che portano al failover si ferma dopo
+2 secondi. `idle` è spento di default: attivarlo di default interromperebbe gli stream lenti di
+chi aggiorna senza cambiare la config. Quando scatta, con causa `idle timeout`, il gateway chiude la
+connessione senza failover.
 
 **Failover solo prima del primo byte.** Dopo, stato e parte della risposta sono già al client:
-accodare l'output di un altro modello produrrebbe una risposta corrotta. Il gateway legge il
-primo blocco prima di rispondere, così una connessione che cade subito può ancora essere
-recuperata. Se lo stream si interrompe dopo, chiude la connessione, così il client non scambia
+accodare l'output di un altro modello produrrebbe una risposta corrotta. Prima di rispondere il gateway
+legge fino al primo dato: in una risposta SSE fino al primo evento `data:`, trattenendo commenti
+e righe vuote fino a 64 KiB; altrimenti il primo blocco del corpo. Così una connessione che cade
+o tace subito può ancora essere recuperata. Se lo stream si interrompe dopo, chiude la connessione, così il client non scambia
 una risposta monca per completa.
+
+**Errori dentro una risposta 2xx.** Un oggetto `"error"` di primo livello in una riga `data:`, o
+in un corpo JSON, conta come tentativo fallito (`upstream stream error`) e mette la destinazione
+in cooldown; il corpo arriva al client invariato. Il gateway cerca solo nella coda che conserva,
+almeno gli ultimi 16 KiB (fino a 32 KiB): un errore seguito da più dati, o in un corpo JSON più
+grande della coda, può non essere rilevato.
 
 **Errori del gateway invece di quelli del provider.** Un 401 di Groq inoltrato al client
 sembrerebbe una chiave del gateway sbagliata. I corpi d'errore dei provider non vengono

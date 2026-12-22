@@ -11,6 +11,12 @@ timeouts:
   # 30s: gemini-3.8-flash sometimes takes longer before it starts to answer.
   stream_header: 60s
   header: 120s         # same, non-streaming: headers arrive when generation ends
+  # From the headers to the first data ("data:" event in a stream, first byte
+  # otherwise). Default 30s; raised like stream_header.
+  first_data: 60s
+  # Longest silence of the provider while relaying; off by default. It cuts the
+  # connection to the client, with no failover.
+  # idle: 60s
 
 cooldown:
   rate_limit: 60s      # after a 429 without Retry-After

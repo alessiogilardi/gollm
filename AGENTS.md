@@ -23,7 +23,7 @@ Before working on performance or on a new feature, read `docs/obiettivi.md`: the
 
 - `make check` must pass before a change is done (gofmt, vet, tests with the race detector).
 - A change on the request path also needs a before/after `tools/memtest` run, with 4096 and 204800
-  byte prompts. Read its output for `incomplete stream`: it exits 0 even when streams fail.
+  byte prompts: it exits 1 if a response is incomplete. `tools/loadtest` measures the added latency.
 - Tests use local fake upstreams. `examples/smoke.py` calls the real providers and spends quota:
   run it only when asked.
 - `.env` holds real keys: leave it unread. `example.env` shows its shape.

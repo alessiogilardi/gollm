@@ -27,6 +27,9 @@ func TestParseAppliesDefaults(t *testing.T) {
 	if c.Timeouts.StreamHeader != 30*time.Second || c.Timeouts.Header != 120*time.Second {
 		t.Errorf("timeouts = %+v", c.Timeouts)
 	}
+	if c.Timeouts.FirstData != 30*time.Second || c.Timeouts.Idle != 0 {
+		t.Errorf("timeouts = %+v", c.Timeouts)
+	}
 	if c.Cooldown.RateLimit != time.Minute || c.Cooldown.Error != 15*time.Second {
 		t.Errorf("cooldown = %+v", c.Cooldown)
 	}
@@ -44,13 +47,16 @@ func TestParseAppliesDefaults(t *testing.T) {
 
 func TestParseOverridesDefaults(t *testing.T) {
 	c, err := Parse([]byte(minimal + `
-timeouts: {stream_header: 5s}
+timeouts: {stream_header: 5s, first_data: 5s, idle: 1m}
 cooldown: {error: 0s}
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.Timeouts.StreamHeader != 5*time.Second || c.Timeouts.Header != 120*time.Second {
+		t.Errorf("timeouts = %+v", c.Timeouts)
+	}
+	if c.Timeouts.FirstData != 5*time.Second || c.Timeouts.Idle != time.Minute {
 		t.Errorf("timeouts = %+v", c.Timeouts)
 	}
 	if c.Cooldown.Error != 0 || c.Cooldown.RateLimit != time.Minute {
@@ -68,6 +74,8 @@ func TestParseRejectsInvalidConfig(t *testing.T) {
 		"bad url":            {strings.Replace(minimal, "https://api.groq.com/openai/v1/", "api.groq.com", 1), "base_url"},
 		"credentials in url": {strings.Replace(minimal, "https://api.groq.com", "https://u:p@api.groq.com", 1), "base_url"},
 		"zero timeout":       {minimal + "timeouts: {stream_header: 0s}\n", "timeout"},
+		"zero first data":    {minimal + "timeouts: {first_data: 0s}\n", "timeout"},
+		"negative idle":      {minimal + "timeouts: {idle: -1s}\n", "idle"},
 		"empty file":         {"", "empty"},
 	}
 	for name, tc := range cases {

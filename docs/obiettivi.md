@@ -249,11 +249,13 @@ go env GOOS GOARCH
 make check
 make build
 go build -o dist/memtest ./tools/memtest
+go build -o dist/loadtest ./tools/loadtest
 ./dist/memtest -bin ./dist/gollmd -streams 50 -prompt 4096 -chunks 200
 ./dist/memtest -bin ./dist/gollmd -streams 50 -prompt 204800 -chunks 200
+./dist/loadtest -bin ./dist/gollmd -label "$(git rev-parse --short HEAD)" -mode sse -clients 10 -requests 1000
 ```
 
-Questi comandi coprono i test e la misura RSS già disponibili. Oggi occorre controllare anche i messaggi di errore di memtest. Dopo aver aggiunto i benchmark di P1, eseguire le misure delle allocazioni senza race detector.
+Questi comandi coprono i test, la misura RSS e la latenza: `memtest` e `loadtest` escono con codice 1 se una risposta è incompleta. I valori di partenza della fase 1 sono in [misure/baseline.md](misure/baseline.md). Le misure delle allocazioni si eseguono senza race detector.
 
 ```sh
 go test -run '^$' -bench . -benchmem -count 5 ./internal/proxy ./internal/metrics
