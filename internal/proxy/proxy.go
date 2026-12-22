@@ -64,78 +64,150 @@ type request struct {
 }
 
 // Chat handles POST /v1/chat/completions using one configuration snapshot.
+// It fills the logical request carried by the context, if any, with the
+// attempts and the outcome.
 func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config) {
+	rec := metrics.RequestFrom(r.Context())
+	if rec == nil {
+		rec = &metrics.Request{} // not recorded anywhere
+	}
 	req, ok := parseRequest(w, r, cfg.Server.MaxBodyBytes)
 	if !ok {
 		return
 	}
+	rec.Stream = req.stream
 	plan, err := p.router.Plan(cfg, req.model)
 	if err != nil {
-		WriteError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", err.Error())
+		reject(w, rec, rejection{http.StatusNotFound, "model_not_found", err.Error()})
 		return
+	}
+	rec.Alias = plan.Alias
+	if rec.Alias == "" {
+		rec.Alias = "_passthrough"
 	}
 
 	var failures []failure
-	for _, target := range plan.Targets {
+	for i, target := range plan.Targets {
+		if i == 1 {
+			p.metrics.FailoverStarted(rec.Alias)
+		}
 		attempt := metrics.Attempt{
 			Time: time.Now(), Alias: plan.Alias, Stream: req.stream,
 			Provider: target.Provider, Model: target.Model,
 		}
 		res, fail := p.send(r.Context(), cfg, target, req)
 		if r.Context().Err() != nil {
-			// The client left: that says nothing about the provider.
+			// The client left: that says nothing about the provider, so the
+			// attempt enters only the logical request.
 			if res != nil {
+				attempt.Status, attempt.UpstreamID = res.StatusCode, res.Header.Get("X-Request-Id")
 				res.close()
+			} else if fail != nil {
+				attempt.Status, attempt.UpstreamID = fail.status, fail.upstreamID
 			}
+			attempt.Class, attempt.UsageState = "canceled", "missing"
+			attempt.Latency = time.Since(attempt.Time)
+			appendAttempt(rec, attempt)
+			rec.Outcome = metrics.OutcomeCanceled
 			return
 		}
 		if fail != nil {
 			p.cooldown(cfg, target, fail)
 			attempt.Status, attempt.Error = fail.status, fail.reason
+			attempt.UpstreamID, attempt.Class, attempt.UsageState = fail.upstreamID, fail.class, "missing"
 			attempt.Latency = time.Since(attempt.Time)
-			p.metrics.Record(attempt)
+			p.addAttempt(rec, attempt)
 			slog.Warn("upstream attempt failed", "provider", target.Provider, "model", target.Model, "reason", fail.reason)
 			failures = append(failures, *fail)
 			continue
 		}
-		p.relay(w, r, cfg, target, req, res, attempt)
+		p.relay(w, r, cfg, target, req, res, attempt, rec)
 		return
 	}
-	p.allFailed(w, failures)
+	p.allFailed(w, rec, failures)
 }
 
+// addAttempt records an attempt in the target counters and in rec.
+func (p *Proxy) addAttempt(rec *metrics.Request, a metrics.Attempt) {
+	a.Seq, a.LatencyMS = len(rec.Attempts)+1, a.Latency.Milliseconds()
+	p.metrics.Record(a)
+	appendAttempt(rec, a)
+}
+
+// appendAttempt adds an attempt to rec only, with its usage. Only the known
+// counts are summed; the usage is partial if an attempt that may have
+// generated tokens did not report them.
+func appendAttempt(rec *metrics.Request, a metrics.Attempt) {
+	a.Seq = len(rec.Attempts) + 1
+	a.LatencyMS = a.Latency.Milliseconds()
+	rec.Attempts = append(rec.Attempts, a)
+	if a.PromptKnown {
+		rec.PromptTokens += a.PromptTokens
+	}
+	if a.CompletionKnown {
+		rec.CompletionTokens += a.CompletionTokens
+	}
+	generated := a.Status/100 == 2 || a.Class == "timeout_first_data" || a.Class == "timeout_idle"
+	if generated && a.UsageState != "reported" {
+		rec.UsagePartial = true
+	}
+}
+
+// rejection is a request refused by the gateway before any attempt.
+type rejection struct {
+	status        int
+	code, message string
+}
+
+// reject answers with a local refusal and notes it in rec, which may be nil.
+func reject(w http.ResponseWriter, rec *metrics.Request, bad rejection) {
+	if rec != nil {
+		rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, bad.status, bad.code
+	}
+	WriteError(w, bad.status, "invalid_request_error", bad.code, bad.message)
+}
+
+// parseRequest reads the body. On a bad one it answers, notes the refusal in
+// the request carried by the context and returns false.
 func parseRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, bool) {
+	req, bad := decodeRequest(w, r, limit)
+	if bad != nil {
+		reject(w, metrics.RequestFrom(r.Context()), *bad)
+		return req, false
+	}
+	return req, true
+}
+
+func decodeRequest(w http.ResponseWriter, r *http.Request, limit int64) (request, *rejection) {
 	var req request
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			WriteError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "body_too_large", "request body too large")
-		} else {
-			WriteError(w, http.StatusBadRequest, "invalid_request_error", "bad_body", "cannot read the request body")
+			return req, &rejection{http.StatusRequestEntityTooLarge, "body_too_large", "request body too large"}
 		}
-		return req, false
+		return req, &rejection{http.StatusBadRequest, "bad_body", "cannot read the request body"}
 	}
 	if err := json.Unmarshal(body, &req.fields); err != nil || req.fields == nil {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "bad_json", "the body must be a JSON object")
-		return req, false
+		return req, &rejection{http.StatusBadRequest, "bad_json", "the body must be a JSON object"}
 	}
 	if json.Unmarshal(req.fields["model"], &req.model) != nil || req.model == "" {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "missing_model", `"model" must be a non-empty string`)
-		return req, false
+		return req, &rejection{http.StatusBadRequest, "missing_model", `"model" must be a non-empty string`}
 	}
 	// A missing or odd "stream" means false; the provider validates it.
 	_ = json.Unmarshal(req.fields["stream"], &req.stream)
-	return req, true
+	return req, nil
 }
 
 // failure is an attempt after which the next target can be tried.
 type failure struct {
 	target     config.Target
-	status     int // 0: no response
+	status     int // the status received, also when the failure came later; 0: no response
 	reason     string
+	class      string // the stable error class of the attempt
+	upstreamID string // the provider's X-Request-Id, if any
 	timeout    bool
-	local      bool          // our own misconfiguration: nothing to wait out
+	broken     bool          // no usable answer (network or timeout): wait before trying again
 	retryAfter time.Duration // from the Retry-After header, 0 if absent
 }
 
@@ -172,13 +244,13 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	if provider.APIKeyEnv != "" {
 		if key = strings.TrimSpace(os.Getenv(provider.APIKeyEnv)); key == "" {
 			fail.reason = "environment variable " + provider.APIKeyEnv + " is not set"
-			fail.local = true
+			fail.class = "missing_key"
 			return nil, fail
 		}
 	}
 	body, err := buildBody(req, target.Model, provider.IncludeUsage)
 	if err != nil {
-		fail.reason, fail.local = "cannot encode the request", true
+		fail.reason, fail.class = "cannot encode the request", "network"
 		return nil, fail
 	}
 
@@ -206,13 +278,26 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 			res.Body.Close()
 		}
 		fail.reason, fail.timeout = headerFailure(stopped, err, context.Cause(ctx))
+		fail.class, fail.broken = "network", true
+		if fail.timeout {
+			fail.class = "timeout_header"
+		}
 		cancel(nil)
 		return nil, fail
 	}
 
 	result := &response{Response: res, ctx: ctx, cancel: cancel}
+	fail.status, fail.upstreamID = res.StatusCode, res.Header.Get("X-Request-Id")
 	if retriable(res.StatusCode) {
-		fail.status, fail.reason = res.StatusCode, strconv.Itoa(res.StatusCode)
+		fail.reason = strconv.Itoa(res.StatusCode)
+		switch {
+		case res.StatusCode == http.StatusTooManyRequests:
+			fail.class = "rate_limited"
+		case res.StatusCode >= 500:
+			fail.class = "http_5xx"
+		default:
+			fail.class = "http_4xx"
+		}
 		fail.retryAfter = retryAfter(res.Header.Get("Retry-After"))
 		// Drain a little so the connection can be reused. The body is not
 		// kept: provider errors may contain account details.
@@ -264,14 +349,16 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		// As for the headers: once the timer has fired the request is
 		// cancelled, even if some data arrived in the meantime.
 		fail.reason, fail.timeout = errFirstDataTimeout.Error(), true
+		fail.class, fail.broken = "timeout_first_data", true
 	case found:
 	case limit:
-		fail.reason = "no data before limit"
+		fail.reason, fail.class, fail.broken = "no data before limit", "network", true
 	case !errors.Is(err, io.EOF):
 		fail.reason = "connection lost before the first byte: " + err.Error()
+		fail.class, fail.broken = "network", true
 	case ok:
-		// The status keeps the target out of the cooldown.
-		fail.status, fail.reason = res.StatusCode, "no data before end"
+		// A complete answer without data: not broken, so no cooldown.
+		fail.reason, fail.class = "no data before end", "network"
 	}
 	if fail.reason != "" {
 		result.close()
@@ -386,14 +473,20 @@ func buildBody(req request, model string, includeUsage bool) ([]byte, error) {
 // line and part of the answer are already at the client, and gluing the output
 // of a second model to them would produce a corrupted response.
 func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config, target config.Target,
-	req request, res *response, attempt metrics.Attempt) {
+	req request, res *response, attempt metrics.Attempt, rec *metrics.Request) {
 	defer res.close()
 
-	for _, h := range []string{"Content-Type", "Cache-Control", "Retry-After", "X-Request-Id"} {
+	for _, h := range []string{"Content-Type", "Cache-Control", "Retry-After"} {
 		if v := res.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}
 	}
+	// The provider's ID has its own header: X-Request-Id is the gateway's.
+	attempt.UpstreamID = res.Header.Get("X-Request-Id")
+	if attempt.UpstreamID != "" {
+		w.Header().Set("X-Upstream-Request-ID", attempt.UpstreamID)
+	}
+	rec.Status = res.StatusCode
 	w.WriteHeader(res.StatusCode)
 
 	// Only the last bytes are kept and parsed, for "usage" and for errors.
@@ -402,6 +495,7 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	chunk, eof := res.first, res.eof
 	buf := make([]byte, bufferSize)
 	var upstreamErr error
+	left := false // a write to the client failed
 	// The idle timer runs only during the reads: the time spent writing to a
 	// slow client must not look like silence of the provider.
 	idle := cfg.Timeouts.Idle
@@ -415,7 +509,8 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		if len(chunk) > 0 {
 			tail.add(chunk)
 			if _, err := w.Write(chunk); err != nil {
-				break // the client left
+				left = true
+				break
 			}
 			if req.stream {
 				// Send each chunk now instead of waiting for a full buffer.
@@ -447,26 +542,37 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	attempt.PromptKnown, attempt.CompletionKnown = usage.PromptKnown, usage.CompletionKnown
 	attempt.UsageState = usage.state()
 	attempt.Latency = time.Since(attempt.Time)
-	if upstreamErr != nil && r.Context().Err() == nil {
-		attempt.Error = "stream interrupted"
+	switch {
+	case left || r.Context().Err() != nil:
+		// The client left: that says nothing about the provider. The class
+		// keeps the attempt out of the usage coverage.
+		attempt.Class, rec.Outcome = "canceled", metrics.OutcomeCanceled
+	case upstreamErr != nil:
+		attempt.Error, attempt.Class = "stream interrupted", "stream_interrupted"
 		if errors.Is(context.Cause(res.ctx), errIdleTimeout) {
-			attempt.Error = errIdleTimeout.Error()
+			attempt.Error, attempt.Class = errIdleTimeout.Error(), "timeout_idle"
 		}
-		p.cooldown(cfg, target, &failure{})
-		p.metrics.Record(attempt)
+		rec.Outcome = metrics.OutcomeInterrupted
+		p.cooldown(cfg, target, &failure{broken: true})
+		p.addAttempt(rec, attempt)
 		slog.Warn("upstream stream interrupted", "provider", target.Provider, "model", target.Model, "error", upstreamErr)
 		// Abort the connection, so the client does not take a truncated
 		// answer for a complete one.
 		panic(http.ErrAbortHandler)
-	}
-	// An error inside a successful answer: it was forwarded as it is, so the
-	// connection ends normally, but the attempt failed.
-	if res.StatusCode < 300 && tail.streamError(isSSE(res.Header), !tail.trimmed) {
-		attempt.Error = "upstream stream error"
-		p.cooldown(cfg, target, &failure{})
+	case res.StatusCode < 300 && tail.streamError(isSSE(res.Header), !tail.trimmed):
+		// An error inside a successful answer: it was forwarded as it is, so
+		// the connection ends normally, but the attempt failed.
+		attempt.Error, attempt.Class = "upstream stream error", "stream_error"
+		rec.Outcome = metrics.OutcomeInterrupted
+		p.cooldown(cfg, target, &failure{broken: true})
 		slog.Warn("upstream stream error", "provider", target.Provider, "model", target.Model)
+	case res.StatusCode < 400:
+		rec.Outcome = metrics.OutcomeSuccess
+	default:
+		// A client error the other targets would repeat, forwarded as it is.
+		rec.Outcome = metrics.OutcomeUpstreamError
 	}
-	p.metrics.Record(attempt)
+	p.addAttempt(rec, attempt)
 }
 
 // cooldown skips the target for a while, depending on why it failed.
@@ -477,7 +583,7 @@ func (p *Proxy) cooldown(cfg *config.Config, target config.Target, f *failure) {
 		if d = f.retryAfter; d == 0 {
 			d = cfg.Cooldown.RateLimit
 		}
-	case f.status >= 500 || f.status == 0 && !f.local:
+	case f.status >= 500 || f.broken:
 		d = cfg.Cooldown.Error
 	}
 	if d <= 0 {
@@ -501,7 +607,7 @@ func retryAfter(v string) time.Duration {
 
 // allFailed answers with a gateway error. Upstream statuses are not forwarded:
 // a provider's 401 would look to the client like a wrong gateway key.
-func (p *Proxy) allFailed(w http.ResponseWriter, failures []failure) {
+func (p *Proxy) allFailed(w http.ResponseWriter, rec *metrics.Request, failures []failure) {
 	rateLimited, timeouts := 0, 0
 	var reasons []string
 	var wait time.Duration
@@ -524,6 +630,10 @@ func (p *Proxy) allFailed(w http.ResponseWriter, failures []failure) {
 		w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(wait.Seconds())), 1)))
 	case timeouts:
 		status = http.StatusGatewayTimeout
+	}
+	rec.Outcome, rec.Status = metrics.OutcomeUpstreamError, status
+	if len(failures) > 0 && timeouts == len(failures) {
+		rec.Outcome = metrics.OutcomeTimeout
 	}
 	WriteError(w, status, "upstream_error", "all_targets_failed",
 		"all upstream targets failed: "+strings.Join(reasons, "; "))

@@ -80,7 +80,11 @@ func start(t *testing.T, extra string, failover bool, ups ...*upstream) *gateway
 	g := &gateway{reg: metrics.New(), rt: router.New()}
 	p := New(g.rt, g.reg)
 	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p.Chat(w, r, cfg)
+		// As the server does: the deferred Finish also runs during the
+		// http.ErrAbortHandler panic of an interrupted stream.
+		rec := g.reg.Begin(time.Now())
+		defer func() { g.reg.Finish(rec, time.Now()) }()
+		p.Chat(w, r.WithContext(metrics.WithRequest(r.Context(), rec)), cfg)
 	}))
 	t.Cleanup(g.Close)
 	return g
@@ -1036,5 +1040,205 @@ func TestUsageKnown(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// request returns the last logical request, once the gateway has finished it.
+func (g *gateway) request(t *testing.T) metrics.Request {
+	t.Helper()
+	g.Close() // waits for the handler, which finishes the request
+	requests := g.reg.Snapshot().Requests
+	if len(requests) == 0 {
+		t.Fatal("no request recorded")
+	}
+	return requests[0]
+}
+
+// withID answers like h, with the given provider request ID.
+func withID(id string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", id)
+		h(w, r)
+	}
+}
+
+func TestGuideCase(t *testing.T) {
+	g := start(t, "", true, fake(t, withID("up-1", status(429, `{}`))), fake(t, withID("up-2", status(200, okBody))))
+	res, body := g.post(t, req)
+	if res.StatusCode != 200 || body != okBody {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if got := res.Header.Get("X-Upstream-Request-ID"); got != "up-2" {
+		t.Errorf("X-Upstream-Request-ID = %q", got)
+	}
+	if got := res.Header.Get("X-Request-Id"); got != "" {
+		t.Errorf("the provider's X-Request-Id must not be copied: %q", got)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeSuccess || rec.Status != 200 || rec.Alias != "x" || rec.Stream {
+		t.Errorf("request = %+v", rec)
+	}
+	if len(rec.Attempts) != 2 {
+		t.Fatalf("attempts = %+v", rec.Attempts)
+	}
+	for i, want := range []struct {
+		class, id string
+		status    int
+	}{{"rate_limited", "up-1", 429}, {"", "up-2", 200}} {
+		a := rec.Attempts[i]
+		if a.Seq != i+1 || a.Class != want.class || a.UpstreamID != want.id || a.Status != want.status {
+			t.Errorf("attempt %d = %+v", i+1, a)
+		}
+	}
+	if a := rec.Attempts[1]; !a.PromptKnown || !a.CompletionKnown || a.UsageState != "reported" {
+		t.Errorf("usage of the relayed attempt = %+v", a)
+	}
+	if a := rec.Attempts[0]; a.UsageState != "missing" {
+		t.Errorf("usage of the failed attempt = %q", a.UsageState)
+	}
+	if got := g.reg.Snapshot().Service.Failovers; got != 1 {
+		t.Errorf("failovers = %d", got)
+	}
+}
+
+func TestUnknownModelRejected(t *testing.T) {
+	g := start(t, "", true, fake(t, status(200, okBody)))
+	if res, body := g.post(t, `{"model":"nope"}`); res.StatusCode != 404 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 404 || rec.Reason != "model_not_found" ||
+		len(rec.Attempts) != 0 || rec.Alias != "" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestAllTimeoutsOutcome(t *testing.T) {
+	block := make(chan struct{})
+	slow := func(w http.ResponseWriter, r *http.Request) { <-block }
+	g := start(t, "timeouts: {header: 50ms}\n", true, fake(t, slow), fake(t, slow))
+	t.Cleanup(func() { close(block) })
+	if res, body := g.post(t, req); res.StatusCode != 504 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeTimeout || rec.Status != 504 || len(rec.Attempts) != 2 {
+		t.Errorf("request = %+v", rec)
+	}
+	for _, a := range rec.Attempts {
+		if a.Class != "timeout_header" {
+			t.Errorf("class = %q", a.Class)
+		}
+	}
+}
+
+func TestCanceledDuringRelay(t *testing.T) {
+	u := fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+				io.WriteString(w, "data: a\n\n")
+				flush()
+			}
+		}
+	}))
+	g := start(t, "", true, u)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, g.URL, strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if _, err := res.Body.Read(make([]byte, 64)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeCanceled || len(rec.Attempts) != 1 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if a := rec.Attempts[0]; a.Class != "canceled" || a.Status != 200 || a.Error != "" {
+		t.Errorf("attempt = %+v", a)
+	}
+	if c := g.reg.Snapshot().Service.Coverage["sse"]; c.Total != 0 {
+		t.Errorf("a canceled stream must stay out of the coverage: %+v", c)
+	}
+}
+
+func TestInterruptedOutcome(t *testing.T) {
+	g := start(t, "", false, fake(t, die("data: a\n\n")))
+	res, err := http.Post(g.URL, "application/json", strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(res.Body)
+	res.Body.Close()
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeInterrupted || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "stream_interrupted" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestStreamErrorOutcome(t *testing.T) {
+	g := start(t, "", false, fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, `data: {"choices":[]}`+"\n\n")
+		flush()
+		io.WriteString(w, errorEvent)
+	})))
+	if res, body := g.post(t, streamReq); res.StatusCode != 200 {
+		t.Fatalf("%d %q", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeInterrupted || len(rec.Attempts) != 1 || rec.Attempts[0].Class != "stream_error" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestUsagePartialRequest(t *testing.T) {
+	g := failsOver(t, shortFirstData, sse(func(_ io.Writer, _ func(), r *http.Request) {
+		<-r.Context().Done()
+	}), "timeout waiting for the first data")
+	rec := g.request(t)
+	if !rec.UsagePartial || rec.PromptTokens != 3 || rec.CompletionTokens != 5 || len(rec.Attempts) != 2 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if a := rec.Attempts[0]; a.Class != "timeout_first_data" || a.Status != 200 {
+		t.Errorf("attempt = %+v", a)
+	}
+}
+
+func TestUsageCompleteRequest(t *testing.T) {
+	g := start(t, "", true, fake(t, status(429, `{}`)), fake(t, status(200, okBody)))
+	if res, body := g.post(t, req); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	rec := g.request(t)
+	if rec.UsagePartial || rec.PromptTokens != 3 || rec.CompletionTokens != 5 {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestNoUpstreamIDOnGatewayError(t *testing.T) {
+	g := start(t, "", true, fake(t, withID("up-1", status(429, `{}`))), fake(t, withID("up-2", status(429, `{}`))))
+	res, body := g.post(t, req)
+	if res.StatusCode != 429 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if got := res.Header.Get("X-Upstream-Request-ID"); got != "" {
+		t.Errorf("X-Upstream-Request-ID = %q", got)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeUpstreamError || rec.Status != 429 || len(rec.Attempts) != 2 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if rec.Attempts[0].UpstreamID != "up-1" || rec.Attempts[1].UpstreamID != "up-2" {
+		t.Errorf("attempts = %+v", rec.Attempts)
 	}
 }
