@@ -18,7 +18,7 @@ const (
 	recentSize = 100 // recent attempts and recent 429s kept
 	windowSize = 100 // latency samples per target
 	maxTargets = 200 // passthrough model names come from clients
-	overflow   = "_other"
+	Overflow   = "_other"
 )
 
 // Attempt is one call to an upstream target. It never contains keys or content.
@@ -57,6 +57,11 @@ type Target struct {
 	LatencyAvgMS     float64    `json:"latency_avg_ms"`
 	LatencyP95MS     float64    `json:"latency_p95_ms"`
 	CooldownUntil    *time.Time `json:"last_cooldown_until,omitempty"`
+
+	// The router's cooldown in force, filled in by /stats: the registry leaves
+	// these two empty.
+	CooldownActive      bool       `json:"cooldown_active"`
+	ActiveCooldownUntil *time.Time `json:"cooldown_until,omitempty"`
 }
 
 // Snapshot is a consistent copy of all the data, newest entries first.
@@ -136,8 +141,8 @@ func (r *Registry) target(provider, model string) *counters {
 	if c, ok := r.targets[k]; ok {
 		return c
 	}
-	if len(r.targets) >= maxTargets && model != overflow {
-		return r.target(provider, overflow)
+	if len(r.targets) >= maxTargets && model != Overflow {
+		return r.target(provider, Overflow)
 	}
 	c := &counters{Target: Target{Provider: provider, Model: model}}
 	r.targets[k] = c
@@ -166,11 +171,14 @@ func (r *Registry) Record(a Attempt) {
 	r.cover(a)
 }
 
-// Cooldown remembers the last cooldown of a target.
+// Cooldown remembers the last cooldown of a target. Like the router, it never
+// shortens one.
 func (r *Registry) Cooldown(provider, model string, until time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.target(provider, model).CooldownUntil = &until
+	if c := r.target(provider, model); c.CooldownUntil == nil || until.After(*c.CooldownUntil) {
+		c.CooldownUntil = &until
+	}
 }
 
 // Snapshot returns a copy of the current data, targets sorted by name.

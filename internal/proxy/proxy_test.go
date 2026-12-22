@@ -161,7 +161,7 @@ func TestFailoverAndCooldownOn429(t *testing.T) {
 	if first.calls.Load() != 1 || second.calls.Load() != 2 {
 		t.Errorf("calls = %d, %d: the cooled target must be skipped", first.calls.Load(), second.calls.Load())
 	}
-	left := g.rt.Remaining(config.Target{Provider: "p0", Model: "real0"})
+	left := g.rt.Remaining(router.KeyOf(config.Target{Provider: "p0", Model: "real0"}))
 	if left < 110*time.Second || left > 120*time.Second {
 		t.Errorf("Retry-After not honoured: %v", left)
 	}
@@ -354,7 +354,7 @@ func TestClientDisconnectDoesNotPenaliseTarget(t *testing.T) {
 		t.Fatal("expected cancellation")
 	}
 	g.Close()
-	if g.rt.Remaining(config.Target{Provider: "p0", Model: "real0"}) != 0 {
+	if g.rt.Remaining(router.KeyOf(config.Target{Provider: "p0", Model: "real0"})) != 0 {
 		t.Error("a client leaving must not cool the target down")
 	}
 }
@@ -537,7 +537,7 @@ func TestFirstDataTimeoutFailsOver(t *testing.T) {
 	g := failsOver(t, shortFirstData, sse(func(_ io.Writer, _ func(), r *http.Request) {
 		<-r.Context().Done()
 	}), "timeout waiting for the first data")
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("a timeout must cool the target down")
 	}
 }
@@ -590,7 +590,7 @@ func TestHeldCommentsLimit(t *testing.T) {
 		flush()
 		<-r.Context().Done()
 	}), "no data before limit")
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("a flood of comments must cool the target down")
 	}
 }
@@ -644,7 +644,7 @@ func TestHeldCommentsLimitWithoutLookahead(t *testing.T) {
 				<-r.Context().Done()
 			}
 		}), "no data before limit")
-		if g.rt.Remaining(firstTarget) == 0 {
+		if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 			t.Errorf("stall %v: the target must be cooled down", stall)
 		}
 	}
@@ -675,7 +675,7 @@ func TestHasDataAcrossReads(t *testing.T) {
 
 func TestEmptyBodyFailsOver(t *testing.T) {
 	g := failsOver(t, "", status(200, ""), "no data before end")
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("an empty answer must not cool the target down")
 	}
 }
@@ -684,7 +684,7 @@ func TestOnlyCommentsThenEOFFailsOver(t *testing.T) {
 	g := failsOver(t, "", sse(func(w io.Writer, _ func(), _ *http.Request) {
 		io.WriteString(w, ": a\n\n")
 	}), "no data before end")
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("an empty answer must not cool the target down")
 	}
 }
@@ -738,7 +738,7 @@ func TestIdleTimeoutCutsSilentStream(t *testing.T) {
 	if got := g.reg.Snapshot().Recent[0].Error; got != "idle timeout" {
 		t.Errorf("error = %q, want %q", got, "idle timeout")
 	}
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("an idle stream must cool the target down")
 	}
 }
@@ -871,7 +871,7 @@ func TestClientLeavesDuringStream(t *testing.T) {
 	}
 	cancel()
 	g.Close() // waits for the handler to notice
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("a client leaving must not cool the target down")
 	}
 }
@@ -956,7 +956,7 @@ func TestStreamErrorIgnoresContent(t *testing.T) {
 	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
 		t.Errorf("error = %q", got)
 	}
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("the target must not be cooled down")
 	}
 }
@@ -988,7 +988,7 @@ func TestStreamErrorIsRecorded(t *testing.T) {
 	if got := g.reg.Snapshot().Recent[0].Error; got != "upstream stream error" {
 		t.Errorf("error = %q", got)
 	}
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("the target must be cooled down")
 	}
 }
@@ -1276,7 +1276,7 @@ func TestForwardedClientErrorClass(t *testing.T) {
 	if c := snap.Service.Coverage["json"]; c.Total != 0 {
 		t.Errorf("an error status must stay out of the coverage: %+v", c)
 	}
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("a client error must not cool the target down")
 	}
 }
@@ -1315,7 +1315,7 @@ func TestStreamErrorThenClientLeaves(t *testing.T) {
 	if got := g.reg.Snapshot().Targets[0].Errors; got != 1 {
 		t.Errorf("errors = %d", got)
 	}
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("the target must be cooled down")
 	}
 }

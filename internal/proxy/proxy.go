@@ -801,8 +801,10 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 // cooldown skips the target for a while, depending on why it failed.
 func (p *Proxy) cooldown(cfg *config.Config, target config.Target, f *failure) {
 	var d time.Duration
+	cause := router.CauseError
 	switch {
 	case f.status == http.StatusTooManyRequests:
+		cause = router.CauseRateLimit
 		if d = f.retryAfter; d == 0 {
 			d = cfg.Cooldown.RateLimit
 		}
@@ -813,7 +815,7 @@ func (p *Proxy) cooldown(cfg *config.Config, target config.Target, f *failure) {
 		return
 	}
 	until := time.Now().Add(d)
-	p.router.Cooldown(target, until)
+	p.router.Cooldown(router.KeyOf(target), until, cause)
 	p.metrics.Cooldown(target.Provider, target.Model, until)
 }
 
@@ -841,7 +843,7 @@ func (p *Proxy) allFailed(w http.ResponseWriter, rec *metrics.Request, failures 
 		}
 		if f.status == http.StatusTooManyRequests {
 			rateLimited++
-			if left := p.router.Remaining(f.target); wait == 0 || left < wait {
+			if left := p.router.Remaining(router.KeyOf(f.target)); wait == 0 || left < wait {
 				wait = left
 			}
 		}

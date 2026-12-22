@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/alessiogilardi/gollm/internal/metrics"
+	"github.com/alessiogilardi/gollm/internal/router"
 )
 
 func writeConfig(t *testing.T, path, body string) {
@@ -1042,4 +1043,56 @@ func TestEarlyRefusalsDoNotWaitForBody(t *testing.T) {
 		t.Errorf("503 after %v", d)
 	}
 	wantClosedWithin(t, conn, 3*time.Second)
+}
+
+// /stats shows the router's cooldowns, not the last one the metrics saw.
+func TestStatsCooldownActive(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); !strings.Contains(string(body), `"real"`) {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{}`)
+	}))
+	defer up.Close()
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	s, ts, _ := setup(t, fmt.Sprintf(`
+providers:
+  p: {base_url: %s, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  fast: {failover: true, targets: [{provider: p, model: limited}, {provider: p, model: real}]}
+`, up.URL))
+	chat(t, ts.URL, "", `{"model":"fast"}`)
+	// A client may name the aggregated row itself: it still shows no cooldown.
+	chat(t, ts.URL, "", `{"model":"p/_other"}`)
+	readStats(t, ts.URL, 2)
+
+	_, body := get(t, ts.URL+"/stats", "")
+	var st struct {
+		Targets []map[string]any `json:"targets"`
+	}
+	if err := json.Unmarshal([]byte(body), &st); err != nil {
+		t.Fatal(err)
+	}
+	rows := map[any]map[string]any{}
+	for _, row := range st.Targets {
+		rows[row["model"]] = row
+	}
+	want, ok := s.router.Cooldowns()[router.Key{Provider: "p", Model: "limited"}]
+	if !ok {
+		t.Fatal("the router has no cooldown for p/limited")
+	}
+	until, _ := rows["limited"]["cooldown_until"].(string)
+	got, err := time.Parse(time.RFC3339Nano, until)
+	if rows["limited"]["cooldown_active"] != true || err != nil || got.Unix() != want.Unix() {
+		t.Errorf("limited = %v, want an active cooldown until %v", rows["limited"], want)
+	}
+	for _, model := range []string{"real", "_other"} {
+		row := rows[model]
+		if row == nil || row["cooldown_active"] != false || row["cooldown_until"] != nil {
+			t.Errorf("%s = %v, want no active cooldown", model, row)
+		}
+	}
 }

@@ -43,8 +43,8 @@ func (r *Registry) alias(name string) *aliasCounters {
 	if c, ok := r.aliases[name]; ok {
 		return c
 	}
-	if len(r.aliases) >= maxAliases && name != overflow {
-		return r.alias(overflow)
+	if len(r.aliases) >= maxAliases && name != Overflow {
+		return r.alias(Overflow)
 	}
 	c := &aliasCounters{outcomes: map[Outcome]int64{}}
 	r.aliases[name] = c

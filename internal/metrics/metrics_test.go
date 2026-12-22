@@ -156,8 +156,8 @@ func TestAliasCardinalityIsBounded(t *testing.T) {
 	for _, m := range regexp.MustCompile(`alias="([^"]*)"`).FindAllStringSubmatch(out, -1) {
 		labels[m[1]] = true
 	}
-	if len(labels) != maxAliases+1 || !labels[overflow] {
-		t.Errorf("alias labels = %d, %s present: %v", len(labels), overflow, labels[overflow])
+	if len(labels) != maxAliases+1 || !labels[Overflow] {
+		t.Errorf("alias labels = %d, %s present: %v", len(labels), Overflow, labels[Overflow])
 	}
 	for _, want := range []string{
 		`gollm_client_requests_total{alias="_other",outcome="success"} 50`,
@@ -166,5 +166,15 @@ func TestAliasCardinalityIsBounded(t *testing.T) {
 		if !strings.Contains(out, want+"\n") {
 			t.Errorf("missing %q", want)
 		}
+	}
+}
+
+func TestMetricsCooldownNeverShrinks(t *testing.T) {
+	r := New()
+	r.Cooldown("a", "m", time.Unix(200, 0))
+	r.Cooldown("a", "m", time.Unix(100, 0))
+	got := r.Snapshot().Targets[0].CooldownUntil
+	if got == nil || !got.Equal(time.Unix(200, 0)) {
+		t.Errorf("cooldown = %v, want the longer one", got)
 	}
 }

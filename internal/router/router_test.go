@@ -64,7 +64,7 @@ func TestPlan(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := New()
 			if tc.cooled {
-				r.Cooldown(a, time.Now().Add(time.Hour))
+				r.Cooldown(KeyOf(a), time.Now().Add(time.Hour), CauseError)
 			}
 			c := testConfig(t, tc.strategy, tc.failover)
 			var got []string
@@ -80,8 +80,8 @@ func TestPlan(t *testing.T) {
 
 func TestAllCooledAreRetried(t *testing.T) {
 	r := New()
-	r.Cooldown(config.Target{Provider: "a", Model: "m1"}, time.Now().Add(time.Hour))
-	r.Cooldown(config.Target{Provider: "b", Model: "m2"}, time.Now().Add(time.Hour))
+	r.Cooldown(KeyOf(config.Target{Provider: "a", Model: "m1"}), time.Now().Add(time.Hour), CauseError)
+	r.Cooldown(KeyOf(config.Target{Provider: "b", Model: "m2"}), time.Now().Add(time.Hour), CauseError)
 	if got := plan(t, r, testConfig(t, "priority", true), "x"); got != "a/m1 b/m2" {
 		t.Errorf("got %q", got)
 	}
@@ -92,13 +92,13 @@ func TestCooldownExpiresAndNeverShrinks(t *testing.T) {
 	now := time.Unix(1000, 0)
 	r.now = func() time.Time { return now }
 	a := config.Target{Provider: "a", Model: "m1"}
-	r.Cooldown(a, now.Add(time.Minute))
-	r.Cooldown(a, now.Add(time.Second)) // must not shorten it
-	if got := r.Remaining(a); got != time.Minute {
+	r.Cooldown(KeyOf(a), now.Add(time.Minute), CauseError)
+	r.Cooldown(KeyOf(a), now.Add(time.Second), CauseError) // must not shorten it
+	if got := r.Remaining(KeyOf(a)); got != time.Minute {
 		t.Errorf("remaining = %v", got)
 	}
 	now = now.Add(2 * time.Minute)
-	if got := r.Remaining(a); got != 0 {
+	if got := r.Remaining(KeyOf(a)); got != 0 {
 		t.Errorf("remaining = %v", got)
 	}
 }
@@ -114,5 +114,54 @@ func TestPassthroughAndUnknown(t *testing.T) {
 		if _, err := r.Plan(c, bad); err == nil {
 			t.Errorf("Plan(%q) should fail", bad)
 		}
+	}
+}
+
+func TestCooldownKeyIgnoresTargetMetadata(t *testing.T) {
+	r := New()
+	a := config.Target{Provider: "a", Model: "m1"}
+	b := config.Target{Provider: "a", Model: "m1"}
+	if got := KeyOf(a); got != (Key{Provider: "a", Model: "m1"}) {
+		t.Errorf("KeyOf = %+v", got)
+	}
+	r.Cooldown(KeyOf(a), time.Now().Add(time.Hour), CauseError)
+	if r.Remaining(KeyOf(b)) == 0 {
+		t.Error("the same provider and model does not share the cooldown")
+	}
+}
+
+func TestCooldownsCopy(t *testing.T) {
+	r := New()
+	now := time.Unix(1000, 0)
+	r.now = func() time.Time { return now }
+	k, gone := Key{"a", "m1"}, Key{"b", "m2"}
+	r.Cooldown(k, now.Add(time.Hour), CauseError)
+	r.Cooldown(gone, now.Add(time.Second), CauseError)
+	now = now.Add(time.Minute)
+
+	got := r.Cooldowns()
+	if len(got) != 1 || !got[k].Equal(time.Unix(1000, 0).Add(time.Hour)) {
+		t.Fatalf("cooldowns = %v, want only the one still in the future", got)
+	}
+	got[gone] = now.Add(time.Hour)
+	delete(got, k)
+	if r.Remaining(k) == 0 || r.Remaining(gone) != 0 {
+		t.Error("changing the returned map changed the router")
+	}
+}
+
+func TestCooldownCauseFollowsExpiry(t *testing.T) {
+	r := New()
+	now := time.Unix(1000, 0)
+	r.now = func() time.Time { return now }
+	k := Key{"a", "m1"}
+	r.Cooldown(k, now.Add(time.Minute), CauseRateLimit)
+	r.Cooldown(k, now.Add(time.Second), CauseError) // shorter: changes nothing
+	if got := r.until[k]; got.cause != CauseRateLimit || !got.until.Equal(now.Add(time.Minute)) {
+		t.Errorf("after a shorter cooldown: %+v", got)
+	}
+	r.Cooldown(k, now.Add(time.Hour), CauseError)
+	if got := r.until[k]; got.cause != CauseError || !got.until.Equal(now.Add(time.Hour)) {
+		t.Errorf("after a longer cooldown: %+v", got)
 	}
 }

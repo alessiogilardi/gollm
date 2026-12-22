@@ -141,7 +141,7 @@ async function refresh() {
       ["provider", "modello", "richieste", "errori", "429", "token in", "token out", "media ms", "p95 ms", "cooldown fino a"],
       s.targets.map(t => ({ cells: [t.provider, t.model, t.requests, t.errors, t.rate_limited,
         t.prompt_tokens, t.completion_tokens, Math.round(t.latency_avg_ms), Math.round(t.latency_p95_ms),
-        time(t.last_cooldown_until)] })));
+        time(t.cooldown_until)] })));
     table("limits", attemptHeads, s.rate_limits.map(attemptRow));
     requestTable(s.requests);
   } catch (e) {

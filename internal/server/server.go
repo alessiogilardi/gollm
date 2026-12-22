@@ -31,6 +31,7 @@ var indexHTML []byte
 type Server struct {
 	path    string
 	cfg     atomic.Pointer[config.Config] // swapped on reload
+	router  *router.Router                // the proxy's: the source of the cooldowns
 	proxy   *proxy.Proxy
 	metrics *metrics.Registry
 	started time.Time
@@ -44,7 +45,8 @@ type Server struct {
 // New loads the configuration file and builds the server.
 func New(path string) (*Server, error) {
 	reg := metrics.New()
-	s := &Server{path: path, metrics: reg, proxy: proxy.New(router.New(), reg), started: time.Now()}
+	rt := router.New()
+	s := &Server{path: path, metrics: reg, router: rt, proxy: proxy.New(rt, reg), started: time.Now()}
 	if err := s.Reload(); err != nil {
 		return nil, err
 	}
@@ -276,11 +278,23 @@ func (s *Server) stats(w http.ResponseWriter, _ *http.Request) {
 		env := cfg.Providers[name].APIKeyEnv
 		providers = append(providers, provider{name, env == "" || os.Getenv(env) != ""})
 	}
+	snapshot := s.metrics.Snapshot()
+	cooldowns := s.router.Cooldowns()
+	for i := range snapshot.Targets {
+		t := &snapshot.Targets[i]
+		// The overflow row adds up many models: no cooldown is its own.
+		if t.Model == metrics.Overflow {
+			continue
+		}
+		if until, ok := cooldowns[router.Key{Provider: t.Provider, Model: t.Model}]; ok {
+			t.CooldownActive, t.ActiveCooldownUntil = true, &until
+		}
+	}
 	writeJSON(w, struct {
 		UptimeSeconds int64      `json:"uptime_seconds"`
 		Providers     []provider `json:"providers"`
 		metrics.Snapshot
-	}{int64(time.Since(s.started).Seconds()), providers, s.metrics.Snapshot()})
+	}{int64(time.Since(s.started).Seconds()), providers, snapshot})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
