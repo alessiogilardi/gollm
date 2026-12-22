@@ -2111,3 +2111,108 @@ func TestAllCoolingResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestPassthroughDisabled(t *testing.T) {
+	up := fake(t, status(200, okBody))
+	g := start(t, "server: {passthrough: false}\n", true, up)
+	res, body := g.post(t, `{"model":"p0/real","messages":[]}`)
+	if res.StatusCode != 404 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	// The same answer as a model that does not exist.
+	_, missing := g.post(t, `{"model":"nope/real","messages":[]}`)
+	if want := strings.Replace(missing, "nope/real", "p0/real", 1); body != want {
+		t.Errorf("body = %s, want %s", body, want)
+	}
+	if !strings.Contains(body, `"code":"model_not_found"`) {
+		t.Errorf("body = %s", body)
+	}
+	if n := up.calls.Load(); n != 0 {
+		t.Errorf("upstream calls = %d", n)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 404 || rec.Reason != "model_not_found" ||
+		len(rec.Attempts) != 0 || rec.Alias != "" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestCapabilities(t *testing.T) {
+	cases := []struct {
+		body   string
+		images bool
+		tools  bool
+	}{
+		{`{"tools":[{"type":"function"}]}`, false, true},
+		{`{"tools":[]}`, false, false},
+		{`{"messages":[{"content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`, true, false},
+		{`{"messages":[{"content":"image_url"}]}`, false, false},
+		{`{"messages":[{"content":[{"type":"text","text":"\"image_url\""}]}]}`, false, false},
+		{`{"tools":null,"messages":null}`, false, false},
+		{`{"tools": [ ] ,"messages": [ {"content" : [ {"type" : "image_url"} ]} ]}`, true, false},
+		{`{"tools":[ {"type":"function"} ],"messages":"bad"}`, false, true},
+		{`{"messages":[{"role":"user"},{"content":[{"type":"text"},{"type":"image_url"}]}],"tools":[{}]}`, true, true},
+	}
+	for _, tc := range cases {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(tc.body), &fields); err != nil {
+			t.Fatal(err)
+		}
+		got := detectNeeds(fields)
+		if want := (router.Needs{Images: tc.images, Tools: tc.tools}); got != want {
+			t.Errorf("%s: %+v, want %+v", tc.body, got, want)
+		}
+	}
+}
+
+// declared runs a gateway with alias "x" on the given upstreams, each target
+// lacking the capabilities of the same index.
+func declared(t *testing.T, unsupported []string, ups ...*upstream) *gateway {
+	t.Helper()
+	var providers, targets strings.Builder
+	for i, u := range ups {
+		fmt.Fprintf(&providers, "  p%d: {base_url: %s/v1}\n", i, u.URL)
+		fmt.Fprintf(&targets, "      - {provider: p%d, model: real%d, unsupported: %s}\n", i, i, unsupported[i])
+	}
+	y := fmt.Sprintf("providers:\n%saliases:\n  x:\n    failover: true\n    targets:\n%s", providers.String(), targets.String())
+	cfg, err := config.Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return serve(t, func() *config.Config { return cfg })
+}
+
+const toolsReq = `{"model":"x","messages":[],"tools":[{"type":"function"}]}`
+
+func TestNoCompatibleTarget(t *testing.T) {
+	a, b := fake(t, status(200, okBody)), fake(t, status(200, okBody))
+	g := declared(t, []string{"[tools]", "[images, tools]"}, a, b)
+	res, body := g.post(t, toolsReq)
+	if res.StatusCode != 400 || !strings.Contains(body, `"code":"no_compatible_target"`) ||
+		!strings.Contains(body, `"type":"invalid_request_error"`) {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if n := a.calls.Load() + b.calls.Load(); n != 0 {
+		t.Errorf("upstream calls = %d", n)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 400 || rec.Reason != "no_compatible_target" ||
+		len(rec.Attempts) != 0 || rec.Alias != "x" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestIncompatibleTargetNotCalled(t *testing.T) {
+	a, b := fake(t, status(200, okBody)), fake(t, status(200, okBody))
+	g := declared(t, []string{"[tools]", "[]"}, a, b)
+	if res, body := g.post(t, toolsReq); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	// A request without tools still goes to the first target.
+	if res, body := g.post(t, req); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if a.calls.Load() != 1 || b.calls.Load() != 1 {
+		t.Errorf("calls = %d, %d, want 1, 1", a.calls.Load(), b.calls.Load())
+	}
+}

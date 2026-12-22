@@ -33,7 +33,7 @@ aliases:
 
 func plan(t *testing.T, r *Router, c *config.Config, model string) string {
 	t.Helper()
-	p, err := r.Plan(c, model)
+	p, err := r.Plan(c, model, Needs{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestPassthroughAndUnknown(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 	for _, bad := range []string{"nope", "zz/m", "a/", ""} {
-		if _, err := r.Plan(c, bad); err == nil {
+		if _, err := r.Plan(c, bad, Needs{}); err == nil {
 			t.Errorf("Plan(%q) should fail", bad)
 		}
 	}
@@ -121,7 +121,7 @@ func TestPassthroughAndUnknown(t *testing.T) {
 func TestCooldownKeyIgnoresTargetMetadata(t *testing.T) {
 	r := New()
 	a := config.Target{Provider: "a", Model: "m1"}
-	b := config.Target{Provider: "a", Model: "m1"}
+	b := config.Target{Provider: "a", Model: "m1", Unsupported: []string{config.Images}}
 	if got := KeyOf(a); got != (Key{Provider: "a", Model: "m1"}) {
 		t.Errorf("KeyOf = %+v", got)
 	}
@@ -182,7 +182,7 @@ func refusing(t *testing.T, strategy string, failover bool) (*Router, *config.Co
 
 func cooling(t *testing.T, r *Router, c *config.Config) CoolingError {
 	t.Helper()
-	p, err := r.Plan(c, "x")
+	p, err := r.Plan(c, "x", Needs{})
 	var e *CoolingError
 	if !errors.As(err, &e) {
 		t.Fatalf("plan = %+v, err = %v, want a CoolingError", p, err)
@@ -268,5 +268,107 @@ func TestPinnedRetry(t *testing.T) {
 	r.Cooldown(first, time.Now().Add(time.Hour), CauseRateLimit)
 	if got := plan(t, r, c, "x"); got != "a/m1" {
 		t.Errorf("plan = %q, want the first target", got)
+	}
+}
+
+// declaring returns testConfig with the first target of alias "x" lacking images.
+func declaring(t *testing.T, strategy string, failover bool) *config.Config {
+	t.Helper()
+	c := testConfig(t, strategy, failover)
+	a := c.Aliases["x"]
+	a.Targets = slices.Clone(a.Targets)
+	a.Targets[0].Unsupported = []string{config.Images}
+	c.Aliases["x"] = a
+	return c
+}
+
+func planWith(t *testing.T, r *Router, c *config.Config, needs Needs) string {
+	t.Helper()
+	p, err := r.Plan(c, "x", needs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s []string
+	for _, tg := range p.Targets {
+		s = append(s, tg.Provider+"/"+tg.Model)
+	}
+	return strings.Join(s, " ")
+}
+
+func TestIncompatibleTargetSkipped(t *testing.T) {
+	r := New()
+	c := declaring(t, "priority", true)
+	if got := planWith(t, r, c, Needs{Images: true}); got != "b/m2" {
+		t.Errorf("plan = %q, want only b/m2", got)
+	}
+	// A need the target does not lack keeps it.
+	if got := planWith(t, r, c, Needs{Tools: true}); got != "a/m1 b/m2" {
+		t.Errorf("plan = %q", got)
+	}
+}
+
+func TestIncompatibleRoundRobin(t *testing.T) {
+	r := New()
+	c := declaring(t, "round-robin", false)
+	for range 3 {
+		if got := planWith(t, r, c, Needs{Images: true}); got != "b/m2" {
+			t.Fatalf("plan = %q, want b/m2", got)
+		}
+	}
+}
+
+func TestPinnedIncompatible(t *testing.T) {
+	for _, refuse := range []bool{false, true} {
+		r := New()
+		c := declaring(t, "priority", false)
+		if refuse {
+			a := c.Aliases["x"]
+			a.WhenAllCooling = config.Refuse
+			c.Aliases["x"] = a
+		}
+		p, err := r.Plan(c, "x", Needs{Images: true})
+		if !errors.Is(err, ErrNoCompatibleTarget) || len(p.Targets) != 0 || p.Alias != "x" {
+			t.Errorf("refuse=%v: plan = %+v, err = %v, want ErrNoCompatibleTarget", refuse, p, err)
+		}
+	}
+}
+
+func TestNoCompatibleTargetBeforeCooldown(t *testing.T) {
+	r, c, now := refusing(t, "priority", true)
+	for i := range c.Aliases["x"].Targets {
+		c.Aliases["x"].Targets[i].Unsupported = []string{config.Tools}
+	}
+	r.Cooldown(first, now.Add(time.Hour), CauseRateLimit)
+	r.Cooldown(second, now.Add(time.Hour), CauseRateLimit)
+	if _, err := r.Plan(c, "x", Needs{Tools: true}); !errors.Is(err, ErrNoCompatibleTarget) {
+		t.Errorf("err = %v, want ErrNoCompatibleTarget", err)
+	}
+}
+
+func TestRefuseConsidersOnlyCompatible(t *testing.T) {
+	r, c, now := refusing(t, "priority", true)
+	a := c.Aliases["x"]
+	a.Targets = slices.Clone(a.Targets)
+	a.Targets[0].Unsupported = []string{config.Images}
+	c.Aliases["x"] = a
+	// The incompatible target is free, yet only the compatible one counts.
+	r.Cooldown(second, now.Add(5*time.Second), CauseError)
+	p, err := r.Plan(c, "x", Needs{Images: true})
+	var e *CoolingError
+	if !errors.As(err, &e) || e.RetryAfter != 5*time.Second || e.RateLimited {
+		t.Errorf("plan = %+v, err = %v, want a CoolingError on b/m2 only", p, err)
+	}
+}
+
+func TestPassthroughDisabledInRouter(t *testing.T) {
+	r := New()
+	c := testConfig(t, "priority", false)
+	off := false
+	c.Server.Passthrough = &off
+	if _, err := r.Plan(c, "a/real", Needs{}); err == nil {
+		t.Error("passthrough disabled still plans a/real")
+	}
+	if got := plan(t, r, c, "x"); got != "a/m1" {
+		t.Errorf("aliases must still work: %q", got)
 	}
 }

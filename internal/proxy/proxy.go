@@ -82,7 +82,16 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 		reject(w, rec, rejection{http.StatusBadRequest, "model_too_long", "model name too long"})
 		return
 	}
-	plan, err := p.router.Plan(cfg, req.model)
+	var needs router.Needs
+	if a, ok := cfg.Aliases[req.model]; ok && a.DeclaresUnsupported() {
+		needs = detectNeeds(req.fields)
+	}
+	plan, err := p.router.Plan(cfg, req.model, needs)
+	if errors.Is(err, router.ErrNoCompatibleTarget) {
+		rec.Alias = plan.Alias
+		reject(w, rec, rejection{http.StatusBadRequest, "no_compatible_target", "no target of this model supports the request"})
+		return
+	}
 	var cooling *router.CoolingError
 	if errors.As(err, &cooling) {
 		if rec != nil {
@@ -171,6 +180,49 @@ func appendAttempt(rec *metrics.Request, a metrics.Attempt) {
 	if generated && a.UsageState != "reported" {
 		rec.UsagePartial = true
 	}
+}
+
+// detectNeeds finds what a request uses among the capabilities a target can
+// declare unsupported: tools with a non-empty tools array, images with a
+// message content part of type image_url. Only the types of the content parts
+// are decoded, so a text that mentions image_url does not count. A field that
+// does not decode needs nothing: the provider judges the request.
+func detectNeeds(fields map[string]json.RawMessage) router.Needs {
+	var needs router.Needs
+	// fields holds valid JSON values: an array is non-empty unless its first
+	// byte after '[' and any space is ']'.
+	if t := fields["tools"]; len(t) > 0 && t[0] == '[' {
+		rest := bytes.TrimLeft(t[1:], " \t\r\n")
+		needs.Tools = len(rest) > 0 && rest[0] != ']'
+	}
+	var messages []struct{ Content imageParts }
+	if json.Unmarshal(fields["messages"], &messages) == nil {
+		for _, m := range messages {
+			needs.Images = needs.Images || bool(m.Content)
+		}
+	}
+	return needs
+}
+
+// imageParts is true for a message content that is an array with a part of
+// type image_url. It decodes from the body in place: a text content is
+// skipped, not copied.
+type imageParts bool
+
+func (p *imageParts) UnmarshalJSON(b []byte) error {
+	if len(b) == 0 || b[0] != '[' {
+		return nil
+	}
+	var parts []struct{ Type string }
+	if json.Unmarshal(b, &parts) != nil {
+		return nil
+	}
+	for _, part := range parts {
+		if part.Type == "image_url" {
+			*p = true
+		}
+	}
+	return nil
 }
 
 // rejection is a request refused by the gateway before any attempt.

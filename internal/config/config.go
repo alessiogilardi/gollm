@@ -25,6 +25,12 @@ const (
 	Refuse = "refuse" // answer at once
 )
 
+// Capabilities a target may declare it lacks.
+const (
+	Images = "images" // image parts in the messages
+	Tools  = "tools"  // a non-empty tools array
+)
+
 // Config is the whole configuration file.
 //
 // A Config is never modified after Parse returns it: a reload builds a new one
@@ -47,7 +53,12 @@ type Server struct {
 	// BodyTimeout bounds the time to receive a request body, from when the
 	// request is admitted.
 	BodyTimeout time.Duration `yaml:"body_timeout"`
+	// Passthrough allows direct "provider/model" names. nil: allowed.
+	Passthrough *bool `yaml:"passthrough"`
 }
+
+// PassthroughEnabled says whether direct "provider/model" names are allowed.
+func (s Server) PassthroughEnabled() bool { return s.Passthrough == nil || *s.Passthrough }
 
 // Timeouts bound each phase of the wait for a provider, never the whole
 // response: a total timeout would cut long streams.
@@ -120,11 +131,28 @@ type Alias struct {
 	Targets        []Target `yaml:"targets"`
 }
 
+// DeclaresUnsupported says whether any target declares a capability it
+// lacks: only then is a request inspected for what it needs.
+func (a Alias) DeclaresUnsupported() bool {
+	for _, t := range a.Targets {
+		if len(t.Unsupported) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Target is one real model at one provider.
 type Target struct {
 	Provider string `yaml:"provider"`
 	Model    string `yaml:"model"`
+	// Unsupported lists the capabilities (Images, Tools) the target lacks. A
+	// capability left out is unknown, and assumed present.
+	Unsupported []string `yaml:"unsupported"`
 }
+
+// Lacks says whether the target declares the capability unsupported.
+func (t Target) Lacks(capability string) bool { return slices.Contains(t.Unsupported, capability) }
 
 // Load reads and validates a configuration file.
 func Load(path string) (*Config, error) {
@@ -221,6 +249,11 @@ func (c *Config) validate() error {
 			}
 			if t.Model == "" {
 				return fmt.Errorf("alias %q: target of %q has no model", name, t.Provider)
+			}
+			for _, u := range t.Unsupported {
+				if u != Images && u != Tools {
+					return fmt.Errorf("alias %q: unknown unsupported capability %q", name, u)
+				}
 			}
 		}
 		c.Aliases[name] = a

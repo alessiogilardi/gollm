@@ -137,6 +137,7 @@ func TestParseRejectsInvalidConfig(t *testing.T) {
 		"provider negative idle":  {withTimeouts("{idle: -1s}"), `provider "groq": timeouts.idle cannot be negative`},
 		"provider unknown field":  {withTimeouts("{headr: 1s}"), "headr"},
 		"empty file":              {"", "empty"},
+		"bad unsupported":         {strings.Replace(minimal, "model: some-model}", "model: some-model, unsupported: [audio]}", 1), `unknown unsupported capability "audio"`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -180,5 +181,43 @@ func TestParseAcceptsWhenAllCoolingRefuse(t *testing.T) {
 	}
 	if got := c.Aliases["fast"].WhenAllCooling; got != Refuse {
 		t.Errorf("when_all_cooling = %q", got)
+	}
+}
+
+func TestPassthroughDefaultsToEnabled(t *testing.T) {
+	c, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Server.PassthroughEnabled() {
+		t.Error("passthrough should be enabled by default")
+	}
+	c, err = Parse([]byte(minimal + "server: {passthrough: false}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Server.PassthroughEnabled() {
+		t.Error("passthrough: false is ignored")
+	}
+}
+
+func TestUnsupportedCapabilities(t *testing.T) {
+	c, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Aliases["fast"].DeclaresUnsupported() {
+		t.Error("an alias without unsupported declares it")
+	}
+	c, err = Parse([]byte(strings.Replace(minimal, "model: some-model}", "model: some-model, unsupported: [images, tools]}", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := c.Aliases["fast"]
+	if !a.DeclaresUnsupported() {
+		t.Error("an alias with unsupported does not declare it")
+	}
+	if got := a.Targets[0]; !got.Lacks(Images) || !got.Lacks(Tools) {
+		t.Errorf("target = %+v", got)
 	}
 }

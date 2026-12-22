@@ -2,6 +2,7 @@
 package router
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -66,15 +67,31 @@ type CoolingError struct {
 
 func (e *CoolingError) Error() string { return "all targets are cooling down" }
 
-// Plan resolves an alias, or a direct "provider/model". With a *CoolingError
-// the Plan carries the alias and no target.
-func (r *Router) Plan(c *config.Config, model string) (Plan, error) {
+// ErrNoCompatibleTarget refuses a request that every target the alias may use
+// declares it cannot serve.
+var ErrNoCompatibleTarget = errors.New("no target supports this request")
+
+// Needs is what a request uses among the capabilities a target can declare
+// unsupported.
+type Needs struct{ Images, Tools bool }
+
+// fits says whether t does not declare unsupported anything the request needs.
+func (n Needs) fits(t config.Target) bool {
+	return (!n.Images || !t.Lacks(config.Images)) && (!n.Tools || !t.Lacks(config.Tools))
+}
+
+// Plan resolves an alias, or a direct "provider/model" if the configuration
+// allows it. With a *CoolingError or ErrNoCompatibleTarget the Plan carries
+// the alias and no target. needs only applies to aliases: a direct name
+// declares nothing.
+func (r *Router) Plan(c *config.Config, model string, needs Needs) (Plan, error) {
 	if a, ok := c.Aliases[model]; ok {
-		targets, err := r.order(model, a)
+		targets, err := r.order(model, a, needs)
 		return Plan{Alias: model, Targets: targets}, err
 	}
 	provider, real, found := strings.Cut(model, "/")
-	if found && real != "" {
+	// With passthrough disabled the name is unknown like any other.
+	if found && real != "" && c.Server.PassthroughEnabled() {
 		if _, ok := c.Providers[provider]; ok {
 			return Plan{Targets: []config.Target{{Provider: provider, Model: real}}}, nil
 		}
@@ -82,18 +99,22 @@ func (r *Router) Plan(c *config.Config, model string) (Plan, error) {
 	return Plan{}, fmt.Errorf("unknown model %q: use an alias or provider/model", model)
 }
 
-// order applies strategy, failover and cooldowns.
+// order applies capabilities, strategy, failover and cooldowns.
 //
 //	              failover: false          failover: true
 //	priority      always the first one     available ones, in list order
 //	round-robin   next available one       available ones, starting from the next
 //
-// With no target available, when_all_cooling decides: try them anyway, or
-// return a *CoolingError.
-func (r *Router) order(alias string, a config.Alias) ([]config.Target, error) {
+// Targets that cannot serve the request are left out first; with none left,
+// ErrNoCompatibleTarget. With no target available, when_all_cooling decides:
+// try them anyway, or return a *CoolingError.
+func (r *Router) order(alias string, a config.Alias, needs Needs) ([]config.Target, error) {
 	// The user picks the provider by hand here: never switch behind their back.
 	pinned := a.Strategy == config.Priority && !a.Failover
 	refuse := a.WhenAllCooling == config.Refuse
+	if pinned && !needs.fits(a.Targets[0]) {
+		return nil, ErrNoCompatibleTarget
+	}
 	if pinned && !refuse {
 		return a.Targets[:1], nil
 	}
@@ -116,10 +137,16 @@ func (r *Router) order(alias string, a config.Alias) ([]config.Target, error) {
 	available := make([]config.Target, 0, len(targets))
 	for i := range targets {
 		t := targets[(start+i)%len(targets)]
+		if !needs.fits(t) {
+			continue
+		}
 		all = append(all, t)
 		if !r.until[KeyOf(t)].until.After(now) {
 			available = append(available, t)
 		}
+	}
+	if len(all) == 0 {
+		return nil, ErrNoCompatibleTarget
 	}
 	if len(available) == 0 {
 		if refuse {
