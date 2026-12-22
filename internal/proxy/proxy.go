@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"mime"
 	"net/http"
 	"os"
 	"strconv"
@@ -274,8 +275,16 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 	return result, nil
 }
 
+// isSSE reports whether the response is a stream of server-sent events. Media
+// types are case-insensitive and "text/event-stream-extra" is another type.
 func isSSE(h http.Header) bool {
-	return strings.HasPrefix(h.Get("Content-Type"), "text/event-stream")
+	v := h.Get("Content-Type")
+	media, _, err := mime.ParseMediaType(v)
+	if err != nil {
+		media, _, _ = strings.Cut(v, ";")
+		media = strings.TrimSpace(media)
+	}
+	return strings.EqualFold(media, "text/event-stream")
 }
 
 // hasData reports whether b, which starts at the beginning of a line, has a

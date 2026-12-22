@@ -396,6 +396,18 @@ func TestHeaderFailure(t *testing.T) {
 	}
 }
 
+func TestIsSSE(t *testing.T) {
+	for in, want := range map[string]bool{
+		"text/event-stream": true, "Text/Event-Stream": true, "text/event-stream; charset=utf-8": true,
+		"TEXT/EVENT-STREAM;charset=utf-8": true, " text/event-stream ;x": true, "text/event-stream; =bad": true,
+		"text/event-stream-extra": false, "application/json": false, "": false,
+	} {
+		if isSSE(http.Header{"Content-Type": {in}}) != want {
+			t.Errorf("%q: want %v", in, want)
+		}
+	}
+}
+
 func TestHasData(t *testing.T) {
 	for in, want := range map[string]bool{
 		"": false, ": ping\n\n": false, "\n\r\n": false, "data: {}\n": true,
