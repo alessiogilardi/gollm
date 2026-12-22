@@ -57,14 +57,14 @@ print(reply.choices[0].message.content)
 
 ## Endpoint
 
-| Endpoint | Cosa fa | Chiave del gateway |
+| Endpoint | Cosa fa | Chiave |
 |---|---|---|
-| `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se configurata (o quella di un client) |
-| `GET /v1/models` | Elenca gli alias | sì, se configurata (o quella di un client) |
+| `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se è configurata una chiave del gateway o dei client |
+| `GET /v1/models` | Elenca gli alias | sì, se è configurata una chiave del gateway o dei client |
 | `GET /healthz` | Risponde `{"status":"ok"}` | no |
-| `GET /stats` | Riepilogo del servizio, contatori, richieste recenti e 429 in JSON | no |
-| `GET /metrics` | Formato testuale Prometheus | no |
-| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, applicazioni, provider, modelli, 429 e richieste recenti con i tentativi espandibili | no |
+| `GET /stats` | Riepilogo del servizio, contatori, richieste recenti e 429 in JSON | solo quella del gateway, con `server.protect_monitoring` |
+| `GET /metrics` | Formato testuale Prometheus | solo quella del gateway, con `server.protect_monitoring` |
+| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, applicazioni, provider, modelli, 429 e richieste recenti con i tentativi espandibili. Se `/stats` è protetto chiede la chiave del gateway | no |
 
 ### ID di richiesta (`X-Request-ID`)
 
@@ -108,6 +108,7 @@ aliases:
 | `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. Questo rifiuto, come il 401 della chiave errata, arriva subito anche a un client che sta ancora inviando il corpo; se la richiesta ha un corpo, la risposta chiude la connessione. |
 | `server.body_timeout` | `30s` | Tempo massimo per ricevere il corpo della richiesta, da quando è ammessa. Allo scadere risponde 408 `body_timeout`, chiude la connessione e libera il posto. Deve essere positivo. |
 | `server.clients` | assente | Mappa nome → variabile con la chiave di quel client, per esempio `clients: {app1: APP1_KEY}`. Le richieste fatte con quella chiave portano il nome del client (vedi [Sicurezza](#sicurezza)). La chiave di `server.api_key_env`, se c'è, resta valida. Una variabile vuota, o due variabili con la stessa chiave, impediscono l'avvio e il reload. |
+| `server.protect_monitoring` | `false` | Se `true`, `/stats` e `/metrics` accettano solo la chiave di `server.api_key_env`, che diventa obbligatoria: senza chiave, con una chiave errata o con quella di un client rispondono 401 `invalid_api_key`. `/healthz` e la pagina web restano liberi; la pagina chiede la chiave (vedi [Sicurezza](#sicurezza)). |
 | `server.passthrough` | `true` | Se `false`, un nome `provider/modello` riceve 404 `model_not_found`, la stessa risposta di un modello sconosciuto, senza chiamare nessun provider: si usano solo gli alias. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
@@ -217,13 +218,22 @@ provider, utile per chiedere assistenza anche sui tentativi falliti.
 
 - Le chiavi stanno solo nelle variabili d'ambiente. Non compaiono in log, `/stats` o `/metrics`.
 - L'ascolto di default è `127.0.0.1:8080`.
-- Se ascolti sulla rete (`--listen 0.0.0.0:8080`) configura `server.api_key_env`. `/stats`,
-  `/metrics` e la pagina web restano aperti: mostrano provider, modelli e conteggi, mai chiavi
-  o contenuti.
+- Se ascolti sulla rete (`--listen 0.0.0.0:8080`) configura `server.api_key_env`. Di default
+  `/stats`, `/metrics` e la pagina web restano aperti: mostrano provider, modelli e conteggi, mai
+  chiavi o contenuti.
+- Con `server.protect_monitoring: true` `/stats` e `/metrics` accettano solo la chiave di
+  `server.api_key_env` (`Authorization: Bearer`), confrontata a tempo costante; la chiave di un
+  client riceve 401, come una chiave errata. Queste richieste non finiscono fra le richieste
+  recenti. `/healthz` resta libero, e così la pagina web, che non contiene dati: su un 401 di
+  `/stats` mostra un modulo con la chiave e smette di interrogare. La chiave inserita resta nel
+  `sessionStorage` della scheda (`gollmd-key`), o solo in memoria se il browser nega lo storage,
+  e parte come `Authorization: Bearer`; se viene rifiutata, o contiene caratteri che un header
+  non ammette, la pagina la cancella e mostra di nuovo il modulo.
 - Con `server.clients` ogni applicazione ha la sua chiave e il suo nome: `auth` accetta la
   chiave di `server.api_key_env` (richiesta senza nome, contata come `_default`) o quella di un
   client, confrontandola a tempo costante con tutte le chiavi configurate, senza fermarsi alla
-  prima uguale. Senza `server.api_key_env` e senza `server.clients` l'accesso resta libero.
+  prima uguale. Il confronto avviene fra digest SHA-256, così il tempo non rivela nemmeno la
+  lunghezza di una chiave, e una chiave vuota non è mai valida. Senza `server.api_key_env` e senza `server.clients` l'accesso resta libero.
 - Un nome di client non può essere vuoto, contenere `/` o iniziare con `_` (riservato a
   `_default` e `_other`). Due client sulla stessa variabile, o un client sulla variabile di
   `server.api_key_env`, sono un errore di configurazione. Due variabili diverse con la stessa
