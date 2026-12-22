@@ -1363,6 +1363,27 @@ aliases:
 		wantReady(t, ts.URL, 200, ready)
 	})
 
+	// priority without failover only ever uses the first target.
+	t.Run("pinned alias", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(up.Close)
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		t.Setenv("TEST_OTHER_KEY", "")
+		_, ts, _ := setup(t, fmt.Sprintf(`
+providers:
+  nokey: {base_url: %[1]s, api_key_env: TEST_OTHER_KEY}
+  p: {base_url: %[1]s, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  keyless: {targets: [{provider: nokey, model: a}, {provider: p, model: b}]}
+  cooling: {targets: [{provider: p, model: cooled}, {provider: p, model: b}]}
+  usable: {targets: [{provider: p, model: c}, {provider: nokey, model: a}]}
+`, up.URL))
+		chat(t, ts.URL, "", `{"model":"cooling"}`)
+		wantReady(t, ts.URL, 503, `{"status":"not_ready","aliases":["cooling","keyless"]}`)
+	})
+
 	t.Run("cooldown", func(t *testing.T) {
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)

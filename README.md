@@ -62,7 +62,7 @@ print(reply.choices[0].message.content)
 | `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se è configurata una chiave del gateway o dei client |
 | `GET /v1/models` | Elenca gli alias | sì, se è configurata una chiave del gateway o dei client |
 | `GET /healthz` | Risponde `{"status":"ok"}` | no |
-| `GET /readyz` | 200 `{"status":"ready"}` se ogni alias ha almeno un target con la chiave presente e fuori cooldown, altrimenti 503 (vedi [Prontezza](#prontezza-readyz)) | no |
+| `GET /readyz` | 200 `{"status":"ready"}` se ogni alias ha almeno un target raggiungibile con la chiave presente e fuori cooldown, altrimenti 503 (vedi [Prontezza](#prontezza-readyz)) | no |
 | `GET /stats` | Riepilogo del servizio, contatori, richieste recenti e 429 in JSON | solo quella del gateway, con `server.protect_monitoring` |
 | `GET /metrics` | Formato testuale Prometheus | solo quella del gateway, con `server.protect_monitoring` |
 | `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, applicazioni, provider, modelli, 429 e richieste recenti con i tentativi espandibili. Se `/stats` è protetto chiede la chiave del gateway | no |
@@ -70,16 +70,17 @@ print(reply.choices[0].message.content)
 ### Prontezza (`/readyz`)
 
 `GET /healthz` dice che il processo risponde; `GET /readyz` dice se può servire i suoi alias.
-Risponde 200 `{"status":"ready"}` se ogni alias ha almeno un target con la chiave presente e fuori
-cooldown, altrimenti 503 con gli alias non serviti in ordine alfabetico:
+Risponde 200 `{"status":"ready"}` se ogni alias ha almeno un target raggiungibile con la chiave
+presente e fuori cooldown, altrimenti 503 con gli alias non serviti in ordine alfabetico:
 
 ```json
 {"status":"not_ready","aliases":["fast"]}
 ```
 
 La chiave è presente se la variabile di `api_key_env` non è vuota; un provider senza `api_key_env`
-non ne richiede. Contano tutti i target dell'elenco, qualunque siano `strategy`, `failover` e
-`unsupported`. Il 503 per cooldown rientra da solo alla scadenza, anche senza nuove richieste, e
+non ne richiede. `unsupported` non conta. Per un alias `priority` senza `failover` conta solo il
+primo target, l'unico che le sue richieste possono raggiungere; per gli altri alias contano tutti i
+target dell'elenco. Il 503 per cooldown rientra da solo alla scadenza, anche senza nuove richieste, e
 compare anche per gli alias con `when_all_cooling: retry`, che intanto continuano a provare. Non
 serve una chiave, nemmeno con `server.protect_monitoring`, e la risposta non nomina provider,
 modelli o variabili. Il gateway non chiama i provider per rispondere.

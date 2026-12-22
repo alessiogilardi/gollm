@@ -350,8 +350,10 @@ func (s *Server) models(w http.ResponseWriter, _ *http.Request, cfg *config.Conf
 	writeJSON(w, map[string]any{"object": "list", "data": data})
 }
 
-// readyz answers 200 if every alias has at least one target whose key is set
-// and that is not cooling down, and otherwise 503 with the names of the others.
+// readyz answers 200 if every alias has at least one target its requests can
+// reach, whose key is set and that is not cooling down, and otherwise 503 with
+// the names of the others. With priority and no failover only the first target
+// can be reached.
 // It is free for anyone, so it names no provider, model or variable. What a
 // target declares unsupported does not count.
 func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
@@ -368,7 +370,12 @@ func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
 	}
 	var unserved []string
 	for _, name := range slices.Sorted(maps.Keys(cfg.Aliases)) {
-		if !slices.ContainsFunc(cfg.Aliases[name].Targets, usable) {
+		a := cfg.Aliases[name]
+		targets := a.Targets
+		if a.Strategy == config.Priority && !a.Failover {
+			targets = targets[:1]
+		}
+		if !slices.ContainsFunc(targets, usable) {
 			unserved = append(unserved, name)
 		}
 	}
