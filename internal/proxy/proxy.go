@@ -35,6 +35,9 @@ var (
 	errIdleTimeout      = errors.New("idle timeout")
 )
 
+// errorBodyTimeout bounds the draining of an error body. Tests shorten it.
+var errorBodyTimeout = 2 * time.Second
+
 // Proxy forwards requests. It is safe for concurrent use.
 type Proxy struct {
 	router  *router.Router
@@ -212,7 +215,11 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		fail.retryAfter = retryAfter(res.Header.Get("Retry-After"))
 		// Drain a little so the connection can be reused. The body is not
 		// kept: provider errors may contain account details.
+		// A provider that stops in the middle of it must not hold up the
+		// failover: cancelling closes the connection.
+		drain := time.AfterFunc(errorBodyTimeout, func() { cancel(nil) })
 		io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+		drain.Stop()
 		result.close()
 		return nil, fail
 	}

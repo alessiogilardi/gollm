@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -661,5 +662,117 @@ func TestIdleIgnoresSlowClient(t *testing.T) {
 	slow.Close() // waits for the handler, which records after the stream ends
 	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
 		t.Errorf("error = %q", got)
+	}
+}
+
+func TestStuckErrorBodyFailsOver(t *testing.T) {
+	old := errorBodyTimeout
+	errorBodyTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { errorBodyTimeout = old })
+	first := fake(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(429)
+		io.WriteString(w, "{")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	})
+	second := fake(t, status(200, okBody))
+	g := start(t, "", true, first, second)
+	client := &http.Client{Timeout: time.Second}
+	res, err := client.Post(g.URL, "application/json", strings.NewReader(req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != 200 || string(body) != okBody {
+		t.Errorf("%d %q %v", res.StatusCode, body, err)
+	}
+}
+
+func TestClientLeavesDuringStream(t *testing.T) {
+	u := fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		end := time.After(2 * time.Second)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-end:
+				return
+			case <-tick.C:
+				io.WriteString(w, "data: a\n\n")
+				flush()
+			}
+		}
+	}))
+	g := start(t, "", true, u)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, g.URL, strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if _, err := res.Body.Read(make([]byte, 64)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	g.Close() // waits for the handler to notice
+	if g.rt.Remaining(firstTarget) != 0 {
+		t.Error("a client leaving must not cool the target down")
+	}
+}
+
+// settledGoroutines waits for the goroutines left by earlier tests to end.
+func settledGoroutines() int {
+	http.DefaultClient.CloseIdleConnections()
+	n := runtime.NumGoroutine()
+	for range 40 {
+		time.Sleep(50 * time.Millisecond)
+		m := runtime.NumGoroutine()
+		if m == n {
+			break
+		}
+		n = m
+	}
+	return n
+}
+
+func TestTimersDoNotLeak(t *testing.T) {
+	before := settledGoroutines()
+	u := fake(t, sse(func(_ io.Writer, _ func(), r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+		}
+	}))
+	g := start(t, "timeouts: {first_data: 5ms}\n", false, u)
+	for range 1000 {
+		if res, body := g.post(t, streamReq); res.StatusCode != 504 {
+			t.Fatalf("%d %s", res.StatusCode, body)
+		}
+	}
+	g.Close()
+	u.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		http.DefaultClient.CloseIdleConnections()
+		n := runtime.NumGoroutine()
+		if n >= before-2 && n <= before+2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines: %d, started with %d", n, before)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
