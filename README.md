@@ -388,7 +388,9 @@ una sola richiesta con due tentativi, una rifiutata dal gateway ha zero tentativ
 contano i **tentativi**: una chiamata con failover ne conta due. La loro latenza è la durata
 totale, stream compreso. Se il client se ne va prima della risposta del provider, il tentativo
 non entra in questi contatori (entra solo nella richiesta); se se ne va durante l'inoltro, ci
-entra senza errore.
+entra senza errore, con due eccezioni: uno stato inoltrato pari o superiore a 400 conta comunque
+in `gollm_errors_total`, e se il client se ne va dopo un errore dentro lo stream già inoltrato il
+tentativo resta `stream_error`, con errore e cooldown, e la richiesta resta `interrupted`.
 
 Ogni richiesta finita ha un solo esito:
 
@@ -398,7 +400,7 @@ Ogni richiesta finita ha un solo esito:
 | `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto |
 | `upstream_error` | tutte le destinazioni fallite, oppure uno stato che non fa scattare il failover (per esempio 400) inoltrato dal provider |
 | `timeout` | tutte le destinazioni fallite per timeout |
-| `canceled` | il client se ne va prima della fine |
+| `canceled` | il client se ne va prima della fine, anche mentre invia il corpo; il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Non lo diventa una risposta completa chiusa dal client dopo l'ultimo byte (resta `success`), né una dopo un errore dentro lo stream già inoltrato (resta `interrupted`) |
 | `interrupted` | risposta fallita dopo l'invio dello stato: stream interrotto, `idle timeout` o errore dentro una risposta 2xx |
 
 Le metriche Prometheus delle richieste:
@@ -435,7 +437,9 @@ la richiesta), `upstream_id` (l'`X-Request-Id` del provider), `prompt_known`, `c
 `usage` e, se non sono riusciti, `class`: `rate_limited`, `http_4xx`, `http_5xx`,
 `timeout_header`, `timeout_first_data`, `timeout_idle`, `network`, `missing_key`,
 `stream_interrupted`, `stream_error` o `canceled`. Nei tentativi di una richiesta
-`provider/modello` il campo `alias` è assente.
+`provider/modello` il campo `alias` è assente. Un tentativo che fallisce dopo gli header (timeout
+del primo dato, nessun dato prima del limite o della fine, connessione persa) ora riporta in
+`status` lo stato ricevuto (per esempio 200), con il guasto in `error` e `class`.
 
 ## Possibili estensioni
 
