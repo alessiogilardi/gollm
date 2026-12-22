@@ -106,10 +106,10 @@ printf '#!/bin/sh\nGODEBUG=gctrace=1 exec ./dist/gollmd "$@"\n' >dist/gollmd-gc 
 
 La pausa è la somma delle due fasi stop-the-world di ogni ciclo (tempo di orologio).
 
-| Commit | Cicli | Pausa mediana (ms) | Pausa massima (ms) | Pause totali (ms) | Heap massimo (MB) | Heap vivo massimo (MB) | RSS di picco (MB) |
+| Commit | Cicli | Pausa mediana (ms) | Pausa massima (ms) | Pause totali (ms) | Heap massimo a fine ciclo (MB) | Heap vivo massimo (MB) | RSS di picco (MB) |
 |---|---|---|---|---|---|---|---|
-| `7a5958c` | 6 | 0,110 | 0,286 | 0,73 | 30 | 23 | 58,0 |
-| `9143fdc` | 7 | 0,088 | 0,169 | 0,63 | 40 | 21 | 58,5 |
+| `7a5958c` | 6 | 0,110 | 0,286 | 0,73 | 33 | 23 | 58,0 |
+| `9143fdc` | 7 | 0,088 | 0,169 | 0,63 | 41 | 21 | 58,5 |
 
 ## Confronto
 
