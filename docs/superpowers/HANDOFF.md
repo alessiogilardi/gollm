@@ -1,6 +1,6 @@
 # Handoff · piano di miglioramento di gollm
 
-Sessione del 21–22 dicembre 2026. **Fase 0** unita e pushata (`v0.0.0`). **Fase 1** unita in `main` il 22 dicembre (`c62254d`), non pushata. Si riparte con la **fase 2**, in modalità subagent-driven.
+Sessione del 21–22 dicembre 2026. **Fase 0** e **fase 1** pushate (`v0.0.0`, `v0.1.0`). **Fase 2** unita in `main` il 22 dicembre (`cb97631`), non pushata. Si riparte con la **fase 3**, in modalità subagent-driven.
 
 ## Fase 0: esito
 
@@ -14,9 +14,56 @@ Sessione del 21–22 dicembre 2026. **Fase 0** unita e pushata (`v0.0.0`). **Fas
 - Le stesse correzioni valgono per il template Python di `py-project-creator`, che non è stato toccato.
 - Da fare dopo il push dell'utente: verificare `v0.0.0` sul remoto e la PR di prova con un test rotto, se l'utente la autorizza.
 
+## Fase 2: esito
+
+- Unita in `main` con `cb97631` (`--no-ff`), non pushata. Il push di `main` rilascerebbe `v0.2.0`.
+- Memtest finale: 50/50 risposte complete con entrambi i prompt; RSS a fine prova 26,6 MB a 4 KiB e 58,6 MB a 200 KiB.
+- Il picco a 200 KiB supera di 4,1 MB la riga della fase 1. In 10 misure alternate però il codice di partenza dà 57,7 MB e HEAD 57,1 MB.
+- loadtest: 222 rps con `/stats` letto ogni secondo e 221 rps con `--access-log`, contro 215 e 214 della fase 1.
+- Revisione finale del ramo senza problemi critici o importanti.
+- Correzioni da revisioni e Codex:
+  - **chiusura della connessione dopo un 413**, persa dietro il wrapper;
+  - **motivo del rifiuto 401** registrato;
+  - **errore nello stream:** resta errore anche se il client se ne va;
+  - **classe `http_4xx`** per i 4xx inoltrati;
+  - **upload interrotto:** esito `canceled`, ma il client riceve comunque il 400;
+  - **primo byte** registrato solo dopo una scrittura riuscita;
+  - **risposta completa:** resta `success` anche se il client chiude subito dopo;
+  - **panic:** registrato come `interrupted`;
+  - **flush fallito:** conta come client uscito;
+  - **copertura dei token** in base al formato reale della risposta;
+  - **ID del provider:** tagliato a 128 byte e copiato.
+- Scelte di Claude da confermare:
+  - **alias configurati come `_none`, `_passthrough` o `_other`** condividono la serie con l'etichetta di sistema. Codex lo ha segnalato quattro volte ed è stato respinto ogni volta, perché la spec fissa quei nomi. Se l'utente vuole separarli, serve una codifica.
+  - **`recent[].status`:** per i fallimenti dopo gli header ora mostra lo stato ricevuto, per esempio 200, invece di 0. È documentato nel README.
+  - **fallimenti della fase 1 senza classe propria:** 2xx senza dati e connessione persa dopo gli header vanno in `network`.
+- Da fare dall'utente: il controllo visivo della dashboard in un browser.
+- Imprecisioni rimandate:
+  - costanti condivise per gli stati dei consumi;
+  - test mancanti:
+    - annullamento durante l'invio;
+    - motivi `bad_json` e `missing_model`;
+    - rapporto di copertura sotto 1 e su SSE;
+    - sovrapposizione garantita nel test di carico;
+  - `Seq` e `LatencyMS` calcolati in due punti;
+  - "cannot encode" in `network`;
+  - il wrapper nasconde `ReaderFrom` e `Pusher`;
+  - `aliasPassthrough` non usato;
+  - return anticipato nel blocco di copertura;
+  - nome del modello passthrough non limitato nel log;
+  - scrittura sincrona su stderr;
+  - focus della tastiera perso a ogni aggiornamento della dashboard;
+  - espressione regolare contro `innerHTML` troppo stretta;
+  - la dashboard non mostra `evicted_requests`;
+  - `Window` descrive solo la durata totale;
+  - formulazioni in `baseline.md`;
+  - un ID tutto di byte di continuazione diventa vuoto;
+  - `MaxResponseHeaderBytes` del transport resta a 10 MiB.
+- Prossima fase: 3, memoria, concorrenza e timeout per provider.
+
 ## Fase 1: esito
 
-- Unita in `main` con `c62254d` (`--no-ff`), non pushata. Il push di `main` rilascerebbe `v0.1.0`.
+- Unita in `main` con `c62254d` (`--no-ff`) e pushata: rilascio `v0.1.0`.
 - Baseline in `docs/misure/baseline.md`. Il confronto finale con memtest dà 26,3 MB a 4 KiB e 57,1 MB a 200 KiB, con 50/50 risposte complete. Il secondo valore è +5,4% sulla mediana, accettato perché sta dentro l'intervallo misurato.
 - Revisione finale del ramo pulita. Codex ha fatto cinque giri; ho corretto:
   - il riconoscimento del tipo SSE e di BOM e `\r`;
