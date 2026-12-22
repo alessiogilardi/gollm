@@ -264,17 +264,21 @@ Due variabili d'ambiente del runtime Go scambiano memoria con CPU. Con 50 client
 
 - `GOGC` (default 100) fa lavorare il GC più spesso: `GOGC=50` costa circa il 14% di CPU in più,
   `GOGC=20` circa il 53%. Vale sempre, anche quando la memoria è lontana dal limite.
-- `GOMEMLIMIT` è un limite morbido: il GC lavora di più solo quando l'heap gli si avvicina, quindi
-  a carico normale costa poco (nella stessa prova la CPU non cambia). Non è un tetto: la RSS
-  comprende anche stack e memoria non ancora restituita al sistema, e può superarlo.
+- `GOMEMLIMIT` è un limite morbido sulla memoria gestita dal runtime Go (heap, stack e memoria non
+  ancora restituita al sistema): il GC lavora di più solo quando questa gli si avvicina, quindi a
+  carico normale costa poco (nella stessa prova la CPU non cambia). La RSS può superarlo, perché
+  comprende anche il binario e la memoria esterna a Go.
 
-`deploy/gollmd.service` imposta `GOMEMLIMIT=48MiB` come protezione per il Pi (1 GB di RAM): sotto
-un picco il GC lavora di più invece di lasciar crescere il gateway fino a `MemoryMax`. Non serve a far rientrare la misura nei 50 MB: le soglie si verificano senza. Sul Pi
-lascia `GOGC` al default; abbassalo (`Environment=GOGC=50` nel servizio) solo se la memoria conta
-più della CPU, e insieme a `server.max_concurrent`, che è il modo più efficace di limitare il
-picco: con 50 prompt da 1 MB la RSS arriva a 163 MB senza limite e a 54 MB con
-`max_concurrent: 10`. Dopo un picco la RSS scende lentamente: 30 secondi dopo la prova non è
-ancora calata. I valori su Linux ARM saranno diversi: rimisura sul Pi.
+`deploy/gollmd.service` imposta `GOMEMLIMIT=48MiB` come protezione per il Pi (1 GB di RAM): vicino
+al limite il GC raccoglie prima e restituisce memoria al sistema più in fretta. Non serve a far
+rientrare la misura nei 50 MB: le soglie si verificano senza. Il limite però non libera i dati
+vivi: se le richieste in corso da sole lo superano, il processo cresce lo stesso. Il picco lo
+limitano solo `server.max_concurrent` e `server.max_body_bytes`: con 50 prompt da 1 MB la RSS
+arriva a 163 MB senza limite e a 54 MB con `max_concurrent: 10`. Sul Pi, con `MemoryMax=96M` nel
+servizio, è `max_concurrent` che evita l'arresto per memoria esaurita sotto molti prompt grandi
+insieme. Lascia `GOGC` al default; abbassalo (`Environment=GOGC=50` nel servizio) solo se la
+memoria conta più della CPU. Dopo un picco la RSS scende lentamente: 30 secondi dopo la prova non
+è ancora calata. I valori su Linux ARM saranno diversi: rimisura sul Pi.
 
 ```sh
 GOOS=linux GOARCH=arm64 go build -o dist/memtest ./tools/memtest   # poi copialo sul Pi
