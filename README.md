@@ -478,7 +478,7 @@ Accanto ai campi di sempre (`uptime_seconds`, `providers`, `targets`, `recent`, 
 | `requests` | le ultime 100 richieste finite, la più recente prima: `id`, `time`, `alias`, `client` (assente fino a quando le chiavi avranno un nome), `stream`, `outcome`, `reason` (il codice di un rifiuto locale), `status`, `duration_ms`, `first_byte_ms` (`null` se non è stato scritto nulla), `prompt_tokens`, `completion_tokens`, `usage_partial` e `attempts` |
 | `evicted_requests` | quante richieste sono uscite da `requests` per far posto alle nuove |
 | `targets[].cooldown_active` | `true` se il target è in cooldown adesso, secondo il router |
-| `targets[].cooldown_until` | fine del cooldown in corso (assente se non c'è); la riga aggregata `_other` non lo mostra. `last_cooldown_until` resta l'ultimo cooldown registrato, anche se già scaduto |
+| `targets[].cooldown_until` | fine del cooldown in corso (assente se non c'è); la riga aggregata `_other` non lo mostra. `last_cooldown_until` è la scadenza più lontana registrata, anche se già passata (un cooldown successivo più breve non la sostituisce; su `_other` è la massima fra i modelli aggregati) |
 
 I tentativi, in `requests[].attempts`, `recent` e `rate_limits`, hanno in più `seq` (da 1 dentro
 la richiesta), `upstream_id` (l'`X-Request-Id` del provider, al massimo 128 byte), `prompt_known`, `completion_known`,

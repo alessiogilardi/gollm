@@ -300,7 +300,7 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 		sample("gollm_tokens_total", t, `,type="completion"`, float64(t.CompletionTokens))
 	}
 
-	header("gollm_cooldown_until_timestamp_seconds", "gauge", "End of the last cooldown.")
+	header("gollm_cooldown_until_timestamp_seconds", "gauge", "Furthest cooldown expiry recorded.")
 	for _, t := range targets {
 		if t.CooldownUntil != nil {
 			sample("gollm_cooldown_until_timestamp_seconds", t, "", float64(t.CooldownUntil.Unix()))
