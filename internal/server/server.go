@@ -102,6 +102,7 @@ func (s *Server) SetAccessLog(l *slog.Logger) { s.access.Store(l) }
 
 // Handler returns the routes. /v1/ needs a key when one is configured;
 // /stats and /metrics need the gateway key with server.protect_monitoring.
+// /healthz and /readyz are always free.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.track(s.auth(s.admitting(s.proxy.Chat))))
@@ -109,6 +110,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
+	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("GET /stats", s.monitoring(s.stats))
 	mux.HandleFunc("GET /metrics", s.monitoring(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -348,6 +350,38 @@ func (s *Server) models(w http.ResponseWriter, _ *http.Request, cfg *config.Conf
 	writeJSON(w, map[string]any{"object": "list", "data": data})
 }
 
+// readyz answers 200 if every alias has at least one target whose key is set
+// and that is not cooling down, and otherwise 503 with the names of the others.
+// It is free for anyone, so it names no provider, model or variable. What a
+// target declares unsupported does not count.
+func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.Config()
+	cooldowns := s.router.Cooldowns()
+	usable := func(t config.Target) bool {
+		if _, cooling := cooldowns[router.KeyOf(t)]; cooling {
+			return false
+		}
+		// As the proxy does: no variable means no key is needed, and a blank
+		// one is not set.
+		env := cfg.Providers[t.Provider].APIKeyEnv
+		return env == "" || strings.TrimSpace(os.Getenv(env)) != ""
+	}
+	var unserved []string
+	for _, name := range slices.Sorted(maps.Keys(cfg.Aliases)) {
+		if !slices.ContainsFunc(cfg.Aliases[name].Targets, usable) {
+			unserved = append(unserved, name)
+		}
+	}
+	status, code := "ready", http.StatusOK
+	if len(unserved) > 0 {
+		status, code = "not_ready", http.StatusServiceUnavailable
+	}
+	writeJSONStatus(w, code, struct {
+		Status  string   `json:"status"`
+		Aliases []string `json:"aliases,omitempty"`
+	}{status, unserved})
+}
+
 func (s *Server) stats(w http.ResponseWriter, _ *http.Request) {
 	type provider struct {
 		Name   string `json:"name"`
@@ -378,8 +412,11 @@ func (s *Server) stats(w http.ResponseWriter, _ *http.Request) {
 	}{int64(time.Since(s.started).Seconds()), providers, snapshot})
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+func writeJSON(w http.ResponseWriter, v any) { writeJSONStatus(w, http.StatusOK, v) }
+
+func writeJSONStatus(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }

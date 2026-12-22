@@ -1279,7 +1279,7 @@ func TestMonitoringProtected(t *testing.T) {
 			t.Errorf("%s with the gateway key: %d %s", path, code, body)
 		}
 	}
-	for _, path := range []string{"/", "/healthz"} {
+	for _, path := range []string{"/", "/healthz", "/readyz"} {
 		code, body := get(t, ts.URL+path, "")
 		if code != 200 || strings.Contains(body, "uniquealias") || strings.Contains(body, "app1") {
 			t.Errorf("%s: %d %s", path, code, body)
@@ -1294,13 +1294,88 @@ func TestMonitoringProtected(t *testing.T) {
 func TestMonitoringOpenByDefault(t *testing.T) {
 	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
 	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "uniquealias", clientsConfig))
-	for _, path := range []string{"/stats", "/metrics", "/", "/healthz"} {
+	for _, path := range []string{"/stats", "/metrics", "/", "/healthz", "/readyz"} {
 		for _, key := range []string{"", "wrong-secret", "one-secret", "gw-secret"} {
 			if code, _ := get(t, ts.URL+path, key); code != 200 {
 				t.Errorf("%s with key %q: %d", path, key, code)
 			}
 		}
 	}
+}
+
+// wantReady asks /readyz without a key and compares status and body exactly.
+func wantReady(t *testing.T, base string, code int, body string) {
+	t.Helper()
+	if got, b := get(t, base+"/readyz", ""); got != code || b != body+"\n" {
+		t.Errorf("/readyz = %d %s, want %d %s", got, b, code, body)
+	}
+}
+
+func TestReadyz(t *testing.T) {
+	const ready = `{"status":"ready"}`
+
+	t.Run("every key set", func(t *testing.T) {
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		t.Setenv("TEST_GATEWAY_KEY", "gw-secret")
+		// A keyless provider has its key by definition.
+		_, ts, _ := setup(t, `
+server: {api_key_env: TEST_GATEWAY_KEY}
+providers:
+  p: {base_url: http://up.test, api_key_env: TEST_PROVIDER_KEY}
+  local: {base_url: http://local.test}
+aliases:
+  fast: {targets: [{provider: p, model: real}]}
+  home: {targets: [{provider: local, model: real}]}
+`)
+		wantReady(t, ts.URL, 200, ready)
+	})
+
+	t.Run("key missing", func(t *testing.T) {
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		// Blank counts as unset, as it does for the proxy.
+		t.Setenv("TEST_OTHER_KEY", "  ")
+		_, ts, _ := setup(t, `
+providers:
+  secretprovider: {base_url: http://up.test, api_key_env: TEST_OTHER_KEY}
+  p: {base_url: http://up.test, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  slow: {targets: [{provider: secretprovider, model: secretmodel}]}
+  fast: {targets: [{provider: secretprovider, model: secretmodel}]}
+  ok: {targets: [{provider: p, model: real}]}
+`)
+		// The exact body holds no provider, model or variable name.
+		wantReady(t, ts.URL, 503, `{"status":"not_ready","aliases":["fast","slow"]}`)
+		// The variables are read at every call.
+		t.Setenv("TEST_OTHER_KEY", "k")
+		wantReady(t, ts.URL, 200, ready)
+	})
+
+	t.Run("one usable target of two", func(t *testing.T) {
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		t.Setenv("TEST_OTHER_KEY", "")
+		_, ts, _ := setup(t, `
+providers:
+  nokey: {base_url: http://up.test, api_key_env: TEST_OTHER_KEY}
+  p: {base_url: http://up.test, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  fast: {failover: true, targets: [{provider: nokey, model: a}, {provider: p, model: b}]}
+`)
+		wantReady(t, ts.URL, 200, ready)
+	})
+
+	t.Run("cooldown", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(up.Close)
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		_, ts, _ := setup(t, yamlFor(up.URL, "fast", "cooldown: {error: 100ms}"))
+		chat(t, ts.URL, "", `{"model":"fast"}`)
+		wantReady(t, ts.URL, 503, `{"status":"not_ready","aliases":["fast"]}`)
+		// Real time: the router's clock is out of reach from here.
+		time.Sleep(150 * time.Millisecond)
+		wantReady(t, ts.URL, 200, ready)
+	})
 }
 
 // An empty bearer never matches, even if a key variable becomes empty after

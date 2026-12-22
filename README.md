@@ -62,9 +62,27 @@ print(reply.choices[0].message.content)
 | `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se è configurata una chiave del gateway o dei client |
 | `GET /v1/models` | Elenca gli alias | sì, se è configurata una chiave del gateway o dei client |
 | `GET /healthz` | Risponde `{"status":"ok"}` | no |
+| `GET /readyz` | 200 `{"status":"ready"}` se ogni alias ha almeno un target con la chiave presente e fuori cooldown, altrimenti 503 (vedi [Prontezza](#prontezza-readyz)) | no |
 | `GET /stats` | Riepilogo del servizio, contatori, richieste recenti e 429 in JSON | solo quella del gateway, con `server.protect_monitoring` |
 | `GET /metrics` | Formato testuale Prometheus | solo quella del gateway, con `server.protect_monitoring` |
 | `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, applicazioni, provider, modelli, 429 e richieste recenti con i tentativi espandibili. Se `/stats` è protetto chiede la chiave del gateway | no |
+
+### Prontezza (`/readyz`)
+
+`GET /healthz` dice che il processo risponde; `GET /readyz` dice se può servire i suoi alias.
+Risponde 200 `{"status":"ready"}` se ogni alias ha almeno un target con la chiave presente e fuori
+cooldown, altrimenti 503 con gli alias non serviti in ordine alfabetico:
+
+```json
+{"status":"not_ready","aliases":["fast"]}
+```
+
+La chiave è presente se la variabile di `api_key_env` non è vuota; un provider senza `api_key_env`
+non ne richiede. Contano tutti i target dell'elenco, qualunque siano `strategy`, `failover` e
+`unsupported`. Il 503 per cooldown rientra da solo alla scadenza, anche senza nuove richieste, e
+compare anche per gli alias con `when_all_cooling: retry`, che intanto continuano a provare. Non
+serve una chiave, nemmeno con `server.protect_monitoring`, e la risposta non nomina provider,
+modelli o variabili. Il gateway non chiama i provider per rispondere.
 
 ### ID di richiesta (`X-Request-ID`)
 
@@ -108,7 +126,7 @@ aliases:
 | `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. Questo rifiuto, come il 401 della chiave errata, arriva subito anche a un client che sta ancora inviando il corpo; se la richiesta ha un corpo, la risposta chiude la connessione. |
 | `server.body_timeout` | `30s` | Tempo massimo per ricevere il corpo della richiesta, da quando è ammessa. Allo scadere risponde 408 `body_timeout`, chiude la connessione e libera il posto. Deve essere positivo. |
 | `server.clients` | assente | Mappa nome → variabile con la chiave di quel client, per esempio `clients: {app1: APP1_KEY}`. Le richieste fatte con quella chiave portano il nome del client (vedi [Sicurezza](#sicurezza)). La chiave di `server.api_key_env`, se c'è, resta valida. Una variabile vuota, o due variabili con la stessa chiave, impediscono l'avvio e il reload. |
-| `server.protect_monitoring` | `false` | Se `true`, `/stats` e `/metrics` accettano solo la chiave di `server.api_key_env`, che diventa obbligatoria: senza chiave, con una chiave errata o con quella di un client rispondono 401 `invalid_api_key`. `/healthz` e la pagina web restano liberi; la pagina chiede la chiave (vedi [Sicurezza](#sicurezza)). |
+| `server.protect_monitoring` | `false` | Se `true`, `/stats` e `/metrics` accettano solo la chiave di `server.api_key_env`, che diventa obbligatoria: senza chiave, con una chiave errata o con quella di un client rispondono 401 `invalid_api_key`. `/healthz`, `/readyz` e la pagina web restano liberi; la pagina chiede la chiave (vedi [Sicurezza](#sicurezza)). |
 | `server.passthrough` | `true` | Se `false`, un nome `provider/modello` riceve 404 `model_not_found`, la stessa risposta di un modello sconosciuto, senza chiamare nessun provider: si usano solo gli alias. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
@@ -225,7 +243,7 @@ provider, utile per chiedere assistenza anche sui tentativi falliti.
 - Con `server.protect_monitoring: true` `/stats` e `/metrics` accettano solo la chiave di
   `server.api_key_env` (`Authorization: Bearer`), confrontata a tempo costante; la chiave di un
   client riceve 401, come una chiave errata. Queste richieste non finiscono fra le richieste
-  recenti. `/healthz` resta libero, e così la pagina web, che non contiene dati: su un 401 di
+  recenti. `/healthz` e `/readyz` restano liberi, e così la pagina web, che non contiene dati: su un 401 di
   `/stats` mostra un modulo con la chiave e smette di interrogare. La chiave inserita resta nel
   `sessionStorage` della scheda (`gollmd-key`), o solo in memoria se il browser nega lo storage,
   e parte come `Authorization: Bearer`; se viene rifiutata, o contiene caratteri che un header
