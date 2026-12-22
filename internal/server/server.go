@@ -120,9 +120,14 @@ func (s *Server) track(next http.HandlerFunc) http.HandlerFunc {
 		defer func() {
 			p := recover()
 			if rec.Outcome == "" {
-				rec.Outcome = metrics.OutcomeSuccess
-				if ctx.Err() != nil {
+				switch {
+				case ctx.Err() != nil:
 					rec.Outcome = metrics.OutcomeCanceled
+				case p != nil:
+					// A handler that broke off did not succeed.
+					rec.Outcome = metrics.OutcomeInterrupted
+				default:
+					rec.Outcome = metrics.OutcomeSuccess
 				}
 			}
 			s.metrics.Finish(rec, time.Now())

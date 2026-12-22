@@ -716,3 +716,36 @@ func TestNoFirstByteWhenWriteFails(t *testing.T) {
 		t.Errorf("first byte = %v after a failed write", rec.FirstByte)
 	}
 }
+
+// A handler that panics with its own value did not succeed.
+func TestPanicIsNoSuccess(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		cancel bool
+		want   metrics.Outcome
+	}{
+		{"live", false, metrics.OutcomeInterrupted},
+		{"client gone", true, metrics.OutcomeCanceled},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, _, _ := setup(t, yamlFor("http://up.test", "fast", ""))
+			h := s.track(func(http.ResponseWriter, *http.Request) { panic("boom") })
+			ctx, cancel := context.WithCancel(context.Background())
+			if c.cancel {
+				cancel()
+			}
+			defer cancel()
+			func() {
+				defer func() {
+					if p := recover(); p != "boom" {
+						t.Errorf("recovered %v, want the handler's panic", p)
+					}
+				}()
+				h(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "POST", "/v1/chat/completions", nil))
+			}()
+			if got := s.metrics.Snapshot().Requests[0].Outcome; got != c.want {
+				t.Errorf("outcome = %s, want %s", got, c.want)
+			}
+		})
+	}
+}
