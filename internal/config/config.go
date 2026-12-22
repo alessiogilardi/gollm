@@ -182,6 +182,9 @@ var forbiddenHeaders = []string{
 	// A provider echoing it would copy the value into /stats, the access log
 	// and X-Upstream-Request-ID.
 	"X-Request-ID",
+	// Framing the gateway owns: a wrong encoding breaks every call, and
+	// 100-continue delays every body.
+	"Content-Encoding", "Expect",
 }
 
 // validateHeaders checks the static headers of a provider. Its errors name a
