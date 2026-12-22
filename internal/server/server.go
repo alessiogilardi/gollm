@@ -172,10 +172,16 @@ type trackingWriter struct {
 }
 
 func (w *trackingWriter) Write(b []byte) (int, error) {
-	if w.rec.FirstByte == 0 && len(b) > 0 {
-		w.rec.FirstByte = max(time.Since(w.rec.Time), 1)
+	if w.rec.FirstByte != 0 {
+		return w.ResponseWriter.Write(b)
 	}
-	return w.ResponseWriter.Write(b)
+	// Timed before the write, noted only if a byte got through.
+	at := max(time.Since(w.rec.Time), 1)
+	n, err := w.ResponseWriter.Write(b)
+	if n > 0 {
+		w.rec.FirstByte = at
+	}
+	return n, err
 }
 
 func (w *trackingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

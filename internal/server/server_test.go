@@ -700,3 +700,19 @@ func TestDashboardSections(t *testing.T) {
 		t.Error("page assigns innerHTML: client data must go through textContent")
 	}
 }
+
+// failingWriter writes nothing.
+type failingWriter struct{ http.ResponseWriter }
+
+func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestNoFirstByteWhenWriteFails(t *testing.T) {
+	rec := &metrics.Request{Time: time.Now().Add(-time.Millisecond)}
+	tw := &trackingWriter{ResponseWriter: failingWriter{httptest.NewRecorder()}, rec: rec}
+	if _, err := tw.Write([]byte("x")); err == nil {
+		t.Fatal("the write must fail")
+	}
+	if rec.FirstByte != 0 {
+		t.Errorf("first byte = %v after a failed write", rec.FirstByte)
+	}
+}
