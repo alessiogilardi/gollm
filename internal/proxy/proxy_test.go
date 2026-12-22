@@ -1242,3 +1242,42 @@ func TestNoUpstreamIDOnGatewayError(t *testing.T) {
 		t.Errorf("attempts = %+v", rec.Attempts)
 	}
 }
+
+// An error event already forwarded counts even if the client then leaves.
+func TestStreamErrorThenClientLeaves(t *testing.T) {
+	const body = `data: {"choices":[]}` + "\n\n" + errorEvent
+	g := start(t, "", false, fake(t, sse(func(w io.Writer, flush func(), r *http.Request) {
+		io.WriteString(w, body)
+		flush()
+		<-r.Context().Done()
+	})))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, g.URL, strings.NewReader(streamReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	got := make([]byte, len(body))
+	if _, err := io.ReadFull(res.Body, got); err != nil || string(got) != body {
+		t.Fatalf("%q %v", got, err)
+	}
+	cancel()
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeInterrupted || len(rec.Attempts) != 1 {
+		t.Fatalf("request = %+v", rec)
+	}
+	if a := rec.Attempts[0]; a.Class != "stream_error" || a.Error != "upstream stream error" {
+		t.Errorf("attempt = %+v", a)
+	}
+	if got := g.reg.Snapshot().Targets[0].Errors; got != 1 {
+		t.Errorf("errors = %d", got)
+	}
+	if g.rt.Remaining(firstTarget) == 0 {
+		t.Error("the target must be cooled down")
+	}
+}

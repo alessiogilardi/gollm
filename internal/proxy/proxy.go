@@ -542,12 +542,9 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	attempt.PromptKnown, attempt.CompletionKnown = usage.PromptKnown, usage.CompletionKnown
 	attempt.UsageState = usage.state()
 	attempt.Latency = time.Since(attempt.Time)
+	clientLeft := left || r.Context().Err() != nil
 	switch {
-	case left || r.Context().Err() != nil:
-		// The client left: that says nothing about the provider. The class
-		// keeps the attempt out of the usage coverage.
-		attempt.Class, rec.Outcome = "canceled", metrics.OutcomeCanceled
-	case upstreamErr != nil:
+	case upstreamErr != nil && !clientLeft:
 		attempt.Error, attempt.Class = "stream interrupted", "stream_interrupted"
 		if errors.Is(context.Cause(res.ctx), errIdleTimeout) {
 			attempt.Error, attempt.Class = errIdleTimeout.Error(), "timeout_idle"
@@ -561,11 +558,16 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		panic(http.ErrAbortHandler)
 	case res.StatusCode < 300 && tail.streamError(isSSE(res.Header), !tail.trimmed):
 		// An error inside a successful answer: it was forwarded as it is, so
-		// the connection ends normally, but the attempt failed.
+		// the connection ends normally, but the attempt failed. That holds
+		// even if the client then left.
 		attempt.Error, attempt.Class = "upstream stream error", "stream_error"
 		rec.Outcome = metrics.OutcomeInterrupted
 		p.cooldown(cfg, target, &failure{broken: true})
 		slog.Warn("upstream stream error", "provider", target.Provider, "model", target.Model)
+	case clientLeft:
+		// The client left: that says nothing about the provider. The class
+		// keeps the attempt out of the usage coverage.
+		attempt.Class, rec.Outcome = "canceled", metrics.OutcomeCanceled
 	case res.StatusCode < 400:
 		rec.Outcome = metrics.OutcomeSuccess
 	default:
