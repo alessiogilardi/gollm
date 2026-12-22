@@ -1,5 +1,24 @@
 # CHANGELOG
 
+## v0.3.0 (2026-12-22)
+
+### Features
+
+- ✨ Allow per-provider timeouts that inherit the global ones ([`3ddc446`](https://github.com/alessiogilardi/gollm/commit/3ddc4464b490f8ba0a1988e9699e84839c6adaaf))
+- ✨ Bound the time to receive a request body and the length of model names ([`bc12562`](https://github.com/alessiogilardi/gollm/commit/bc1256224d14fb498e83c67a9c59ff8e850065db))
+- ✨ Add server.max_concurrent with an immediate 503 gateway_busy ([`2bd48be`](https://github.com/alessiogilardi/gollm/commit/2bd48bea1ff127324574bce2e8c682699e83ee17))
+
+### Bug Fixes
+
+- 🐛 Free the encoded request body while the response streams ([`b69b028`](https://github.com/alessiogilardi/gollm/commit/b69b0284b9263ee241087438dd61e773cece9fcd))
+- 🐛 Recognise a body timeout hidden behind a chunked trailer error ([`2b0ac91`](https://github.com/alessiogilardi/gollm/commit/2b0ac9139a67e39fa807dcc78fb34132767b3997))
+- 🐛 Lower the presized buffer and free a body that cannot be reused ([`cf3fd17`](https://github.com/alessiogilardi/gollm/commit/cf3fd176f46fdd5466b959eb2657f54783513d8c))
+- 🐛 Cap the buffer sized from the declared body length ([`d78f5c5`](https://github.com/alessiogilardi/gollm/commit/d78f5c59e1be79f610224eb14d52cd0a905b9b0e))
+
+### Performance
+
+- ⚡️ Size the request buffer, reuse the encoded body and drop it before relaying ([`da4249d`](https://github.com/alessiogilardi/gollm/commit/da4249d36d57674ba734c139017008d4f8f0d515))
+
 ## v0.2.0 (2026-12-22)
 
 ### Features
