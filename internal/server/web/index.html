@@ -100,7 +100,7 @@ const clientNames = { _default: "predefinita", _other: "altre" };
 
 function clientRows(clients) {
   return (clients || []).map(c => ({ cells: [
-    clientNames[c.name] || c.name, c.requests,
+    (Object.hasOwn(clientNames, c.name) ? clientNames[c.name] : c.name), c.requests,
     Object.entries(outcomes).filter(([k]) => c.outcomes[k]).map(([k, name]) => name + " " + c.outcomes[k]).join(", "),
     c.prompt_tokens, c.completion_tokens,
   ] }));

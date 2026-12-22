@@ -712,7 +712,9 @@ func TestDashboardSections(t *testing.T) {
 	}
 	// The login for a protected /stats.
 	for _, want := range []string{`<form id="login"`, `type="password"`, "Accedi", `"gollmd-key"`,
-		"sessionStorage", `"Bearer "`, "401"} {
+		"sessionStorage", `"Bearer "`, "401",
+		// A client named "constructor" must not resolve a prototype property.
+		"Object.hasOwn(clientNames"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page does not contain %s", want)
 		}
