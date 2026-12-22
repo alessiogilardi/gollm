@@ -1,6 +1,6 @@
 # Handoff · piano di miglioramento di gollm
 
-Sessione del 21–22 dicembre 2026. **Fase 0** e **fase 1** pushate (`v0.0.0`, `v0.1.0`). **Fase 2** unita in `main` il 22 dicembre (`cb97631`), non pushata. Si riparte con la **fase 3**, in modalità subagent-driven.
+Sessione del 21–22 dicembre 2026. **Fasi 0–2** pushate (`v0.0.0`, `v0.1.0`, `v0.2.0`). **Fase 3** unita in `main` il 22 dicembre (`253641b`), non pushata. Si riparte con la **fase 4**, in modalità subagent-driven.
 
 ## Fase 0: esito
 
@@ -14,9 +14,50 @@ Sessione del 21–22 dicembre 2026. **Fase 0** e **fase 1** pushate (`v0.0.0`, `
 - Le stesse correzioni valgono per il template Python di `py-project-creator`, che non è stato toccato.
 - Da fare dopo il push dell'utente: verificare `v0.0.0` sul remoto e la PR di prova con un test rotto, se l'utente la autorizza.
 
+## Fase 3: esito
+
+- Unita in `main` con `253641b` (`--no-ff`), non pushata. Il push di `main` rilascerebbe `v0.3.0`.
+- Nuova configurazione:
+  - `server.max_concurrent`: 503 `gateway_busy` immediato, metrica `gollm_admitted_requests`;
+  - `server.body_timeout`: 408 `body_timeout`;
+  - limite di 256 byte sui nomi modello non configurati (400 `model_too_long`);
+  - timeout per provider (`providers.*.timeouts`), ereditati campo per campo dal globale.
+- Memoria:
+  - con una richiesta da 200 KiB e 2 tentativi, −38,9% di byte allocati (obiettivo −20%);
+  - throughput entro il 5% in tutte le configurazioni.
+- **Criterio di uscita non raggiunto:** picco con 50 prompt da 200 KiB a 54–55 MB senza `GOMEMLIMIT`, contro 50 MiB. Soglia invariata, compromesso registrato in `docs/misure/baseline.md`:
+
+  | Impostazione | Picco | CPU in più |
+  |---|---|---|
+  | `GOGC=50` | 50,0 MiB | +14% |
+  | `GOGC=20` | 47,1 MiB | +53% |
+
+  - Il picco si forma durante lettura e serializzazione delle richieste. L'approccio 2 della spec (riscrivere solo il campo `model`) non è stato tentato.
+  - La revisione finale ha scoperto che il transport HTTP teneva in memoria il corpo inviato per tutto lo stream. Ora viene liberato (prova da 16 MiB: da +16,1 a +0,1 MiB), ma il picco di memtest non cambia.
+- Prova di pressione con 50 prompt da 1 MiB:
+  - senza limite, picco di 163 MB;
+  - con `max_concurrent: 10`, picco di 54 MB, con 10 richieste accettate e 40 rifiutate.
+  - Sul Pi è `max_concurrent` a evitare l'arresto per memoria esaurita, non `GOMEMLIMIT`.
+- Codex: due passaggi sull'intero ramo, nessun rilievo. I rilievi trovati durante i task sono stati corretti dai subagent.
+- Scelte di Claude da confermare:
+  - **401 e 503 prima della lettura del corpo:** rispondono subito anche a un client che sta ancora caricando, ma chiudono la connessione.
+  - **Passthrough sopra i 256 byte:** rifiutato anche se il modello è in config; resta l'alias.
+  - **Buffer preallocato:** al massimo 256 KiB. Una connessione ferma tiene al massimo 256 KiB per `body_timeout`.
+  - **Avvio di `body_timeout`:** dopo autenticazione e ammissione.
+  - **Rifiuto per tempo scaduto:** il limite di tempo sulla lettura resta attivo, per limitare la lettura del corpo rimasto.
+- Da fare dall'utente:
+  - misura sul Pi, nella riga vuota di `docs/misure/baseline.md`;
+  - scegliere se impostare `max_concurrent` e `GOGC` nel servizio.
+- Imprecisioni rimandate (22): elenco completo nel resoconto della fase. Le principali:
+  - test con soglie di tempo strette che possono fallire su una CI lenta;
+  - un memtest in cui tutte le richieste vengono rifiutate termina con successo;
+  - `TimeoutsFor` dà zero su un `Config` non creato da `Parse`;
+  - alcune formulazioni in `baseline.md`.
+- Prossima fase: 4.
+
 ## Fase 2: esito
 
-- Unita in `main` con `cb97631` (`--no-ff`), non pushata. Il push di `main` rilascerebbe `v0.2.0`.
+- Unita in `main` con `cb97631` (`--no-ff`) e pushata: rilascio `v0.2.0`.
 - Memtest finale: 50/50 risposte complete con entrambi i prompt; RSS a fine prova 26,6 MB a 4 KiB e 58,6 MB a 200 KiB.
 - Il picco a 200 KiB supera di 4,1 MB la riga della fase 1. In 10 misure alternate però il codice di partenza dà 57,7 MB e HEAD 57,1 MB.
 - loadtest: 222 rps con `/stats` letto ogni secondo e 221 rps con `--access-log`, contro 215 e 214 della fase 1.
