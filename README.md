@@ -400,7 +400,7 @@ Ogni richiesta finita ha un solo esito:
 | `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto |
 | `upstream_error` | tutte le destinazioni fallite, oppure uno stato che non fa scattare il failover (per esempio 400) inoltrato dal provider |
 | `timeout` | tutte le destinazioni fallite per timeout |
-| `canceled` | il client se ne va prima della fine, anche mentre invia il corpo; il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Non lo diventa una risposta completa chiusa dal client dopo l'ultimo byte (resta `success`), né una dopo un errore dentro lo stream già inoltrato (resta `interrupted`) |
+| `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx o 3xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |
 | `interrupted` | risposta fallita dopo l'invio dello stato: stream interrotto, `idle timeout` o errore dentro una risposta 2xx |
 
 Le metriche Prometheus delle richieste:
@@ -410,7 +410,7 @@ Le metriche Prometheus delle richieste:
 | `gollm_client_requests_total` | counter | `alias`, `outcome` | Richieste finite |
 | `gollm_failovers_total` | counter | `alias` | Richieste che hanno avviato un secondo tentativo, contate quando parte |
 | `gollm_inflight_requests` | gauge | nessuna | Richieste in corso, comprese quelle che poi verranno rifiutate |
-| `gollm_usage_coverage_ratio` | gauge | `stream` (`json`, `sse`) | Quota, dall'avvio, delle risposte 2xx completate che hanno comunicato entrambi i conteggi dei token; la serie manca finché non ce n'è nessuna |
+| `gollm_usage_coverage_ratio` | gauge | `stream` (`json`, `sse`) | Quota, dall'avvio, delle risposte 2xx completate che hanno comunicato entrambi i conteggi dei token; la serie manca finché non ce n'è nessuna. La label segue il formato della risposta, non il campo `stream` della richiesta: un provider che risponde JSON a una richiesta in streaming conta in `json` |
 
 La label `alias` è un alias configurato, oppure `_passthrough` (richiesta `provider/modello`),
 `_none` (rifiutata prima di conoscere l'alias) o `_other`, che raccoglie i nuovi nomi oltre i 200
