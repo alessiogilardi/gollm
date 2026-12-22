@@ -55,7 +55,25 @@ func New(rt *router.Router, reg *metrics.Registry) *Proxy {
 	// Transparent gzip would buffer the stream while decompressing.
 	transport.DisableCompression = true
 	// No Client.Timeout: it would also limit the body and cut long streams.
-	return &Proxy{router: rt, metrics: reg, client: &http.Client{Transport: transport}}
+	return &Proxy{router: rt, metrics: reg, client: &http.Client{
+		Transport: noLocation{transport},
+		// A redirect is never followed: the provider's headers and key must
+		// not reach another destination.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+}
+
+// noLocation drops the Location of a 3xx before the client sees it: the client
+// parses it before CheckRedirect, and its error on a bad one quotes the value,
+// which would end up in logs, /stats and the error body.
+type noLocation struct{ http.RoundTripper }
+
+func (t noLocation) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := t.RoundTripper.RoundTrip(r)
+	if err == nil && res.StatusCode/100 == 3 {
+		res.Header.Del("Location")
+	}
+	return res, err
 }
 
 // request is a client request after parsing.
@@ -82,7 +100,24 @@ func (p *Proxy) Chat(w http.ResponseWriter, r *http.Request, cfg *config.Config)
 		reject(w, rec, rejection{http.StatusBadRequest, "model_too_long", "model name too long"})
 		return
 	}
-	plan, err := p.router.Plan(cfg, req.model)
+	var needs router.Needs
+	if a, ok := cfg.Aliases[req.model]; ok && a.DeclaresUnsupported() {
+		needs = detectNeeds(req.fields)
+	}
+	plan, err := p.router.Plan(cfg, req.model, needs)
+	if errors.Is(err, router.ErrNoCompatibleTarget) {
+		rec.Alias = plan.Alias
+		reject(w, rec, rejection{http.StatusBadRequest, "no_compatible_target", "no target of this model supports the request"})
+		return
+	}
+	var cooling *router.CoolingError
+	if errors.As(err, &cooling) {
+		if rec != nil {
+			rec.Alias = plan.Alias
+		}
+		refuseCooling(w, rec, cooling)
+		return
+	}
 	if err != nil {
 		reject(w, rec, rejection{http.StatusNotFound, "model_not_found", err.Error()})
 		return
@@ -177,6 +212,26 @@ func reject(w http.ResponseWriter, rec *metrics.Request, bad rejection) {
 		rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, bad.status, bad.code
 	}
 	WriteError(w, bad.status, "invalid_request_error", bad.code, bad.message)
+}
+
+// refuseCooling refuses a request no target can take now: 429 if only quotas
+// stand in the way, otherwise 503, with the time of the first expiry.
+func refuseCooling(w http.ResponseWriter, rec *metrics.Request, e *router.CoolingError) {
+	status := http.StatusServiceUnavailable
+	if e.RateLimited {
+		status = http.StatusTooManyRequests
+	}
+	setRetryAfter(w, e.RetryAfter)
+	const code = "all_targets_cooling"
+	if rec != nil {
+		rec.Outcome, rec.Status, rec.Reason = metrics.OutcomeRejected, status, code
+	}
+	WriteError(w, status, "upstream_error", code, "all targets are cooling down, retry later")
+}
+
+// setRetryAfter sets the header in whole seconds, rounded up and at least 1.
+func setRetryAfter(w http.ResponseWriter, wait time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(wait.Seconds())), 1)))
 }
 
 // errBodyTimeout refuses a body that did not arrive within body_timeout.
@@ -377,8 +432,8 @@ type heldBody struct {
 func newHeldBody(b []byte) *heldBody { return &heldBody{size: int64(len(b)), b: b} }
 
 // open returns a new reader over the body. It is also the request's GetBody,
-// which the transport uses to send the body again on a retry or a redirect;
-// those only happen before a response is chosen, so before release.
+// which the transport uses to send the body again on a retry; that only
+// happens before a response is chosen, so before release.
 func (h *heldBody) open() (io.ReadCloser, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -479,6 +534,10 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 		out.GetBody, out.ContentLength = held.open, held.size
 	}
 	if err == nil {
+		// First, so that the gateway's own headers always win.
+		for name, value := range provider.Headers {
+			out.Header.Set(name, value)
+		}
 		out.Header.Set("Content-Type", "application/json")
 		if key != "" {
 			out.Header.Set("Authorization", "Bearer "+key)
@@ -501,9 +560,12 @@ func (p *Proxy) send(ctx context.Context, cfg *config.Config, target config.Targ
 
 	result := &response{Response: res, ctx: ctx, cancel: cancel}
 	fail.status, fail.upstreamID = res.StatusCode, upstreamID(res.Header)
-	if retriable(res.StatusCode) {
+	redirect := res.StatusCode/100 == 3 // never followed: see New
+	if redirect || retriable(res.StatusCode) {
 		fail.reason = strconv.Itoa(res.StatusCode)
 		switch {
+		case redirect:
+			fail.class = "redirect"
 		case res.StatusCode == http.StatusTooManyRequests:
 			fail.class = "rate_limited"
 		case res.StatusCode >= 500:
@@ -789,7 +851,7 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		// The client left: that says nothing about the provider. The class
 		// keeps the attempt out of the usage coverage.
 		attempt.Class, rec.Outcome = "canceled", metrics.OutcomeCanceled
-	case res.StatusCode < 400:
+	case res.StatusCode < 300:
 		rec.Outcome = metrics.OutcomeSuccess
 	default:
 		// A client error the other targets would repeat, forwarded as it is.
@@ -801,19 +863,21 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, cfg *config.Config
 // cooldown skips the target for a while, depending on why it failed.
 func (p *Proxy) cooldown(cfg *config.Config, target config.Target, f *failure) {
 	var d time.Duration
+	cause := router.CauseError
 	switch {
 	case f.status == http.StatusTooManyRequests:
+		cause = router.CauseRateLimit
 		if d = f.retryAfter; d == 0 {
 			d = cfg.Cooldown.RateLimit
 		}
-	case f.status >= 500 || f.broken:
+	case f.status >= 500 || f.status/100 == 3 || f.broken:
 		d = cfg.Cooldown.Error
 	}
 	if d <= 0 {
 		return
 	}
 	until := time.Now().Add(d)
-	p.router.Cooldown(target, until)
+	p.router.Cooldown(router.KeyOf(target), until, cause)
 	p.metrics.Cooldown(target.Provider, target.Model, until)
 }
 
@@ -841,7 +905,7 @@ func (p *Proxy) allFailed(w http.ResponseWriter, rec *metrics.Request, failures 
 		}
 		if f.status == http.StatusTooManyRequests {
 			rateLimited++
-			if left := p.router.Remaining(f.target); wait == 0 || left < wait {
+			if left := p.router.Remaining(router.KeyOf(f.target)); wait == 0 || left < wait {
 				wait = left
 			}
 		}
@@ -850,7 +914,7 @@ func (p *Proxy) allFailed(w http.ResponseWriter, rec *metrics.Request, failures 
 	switch len(failures) {
 	case rateLimited:
 		status = http.StatusTooManyRequests
-		w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(wait.Seconds())), 1)))
+		setRetryAfter(w, wait)
 	case timeouts:
 		status = http.StatusGatewayTimeout
 	}
@@ -863,7 +927,11 @@ func (p *Proxy) allFailed(w http.ResponseWriter, rec *metrics.Request, failures 
 }
 
 // WriteError answers in the OpenAI error format, which the SDKs understand.
+// Where the response already has a request ID, the message ends with it.
 func WriteError(w http.ResponseWriter, status int, kind, code, message string) {
+	if id := w.Header().Get("X-Request-ID"); id != "" {
+		message += " (request " + id + ")"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{

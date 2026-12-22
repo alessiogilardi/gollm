@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -161,7 +162,7 @@ func TestFailoverAndCooldownOn429(t *testing.T) {
 	if first.calls.Load() != 1 || second.calls.Load() != 2 {
 		t.Errorf("calls = %d, %d: the cooled target must be skipped", first.calls.Load(), second.calls.Load())
 	}
-	left := g.rt.Remaining(config.Target{Provider: "p0", Model: "real0"})
+	left := g.rt.Remaining(router.KeyOf(config.Target{Provider: "p0", Model: "real0"}))
 	if left < 110*time.Second || left > 120*time.Second {
 		t.Errorf("Retry-After not honoured: %v", left)
 	}
@@ -354,7 +355,7 @@ func TestClientDisconnectDoesNotPenaliseTarget(t *testing.T) {
 		t.Fatal("expected cancellation")
 	}
 	g.Close()
-	if g.rt.Remaining(config.Target{Provider: "p0", Model: "real0"}) != 0 {
+	if g.rt.Remaining(router.KeyOf(config.Target{Provider: "p0", Model: "real0"})) != 0 {
 		t.Error("a client leaving must not cool the target down")
 	}
 }
@@ -537,7 +538,7 @@ func TestFirstDataTimeoutFailsOver(t *testing.T) {
 	g := failsOver(t, shortFirstData, sse(func(_ io.Writer, _ func(), r *http.Request) {
 		<-r.Context().Done()
 	}), "timeout waiting for the first data")
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("a timeout must cool the target down")
 	}
 }
@@ -590,7 +591,7 @@ func TestHeldCommentsLimit(t *testing.T) {
 		flush()
 		<-r.Context().Done()
 	}), "no data before limit")
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("a flood of comments must cool the target down")
 	}
 }
@@ -644,7 +645,7 @@ func TestHeldCommentsLimitWithoutLookahead(t *testing.T) {
 				<-r.Context().Done()
 			}
 		}), "no data before limit")
-		if g.rt.Remaining(firstTarget) == 0 {
+		if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 			t.Errorf("stall %v: the target must be cooled down", stall)
 		}
 	}
@@ -675,7 +676,7 @@ func TestHasDataAcrossReads(t *testing.T) {
 
 func TestEmptyBodyFailsOver(t *testing.T) {
 	g := failsOver(t, "", status(200, ""), "no data before end")
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("an empty answer must not cool the target down")
 	}
 }
@@ -684,7 +685,7 @@ func TestOnlyCommentsThenEOFFailsOver(t *testing.T) {
 	g := failsOver(t, "", sse(func(w io.Writer, _ func(), _ *http.Request) {
 		io.WriteString(w, ": a\n\n")
 	}), "no data before end")
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("an empty answer must not cool the target down")
 	}
 }
@@ -738,7 +739,7 @@ func TestIdleTimeoutCutsSilentStream(t *testing.T) {
 	if got := g.reg.Snapshot().Recent[0].Error; got != "idle timeout" {
 		t.Errorf("error = %q, want %q", got, "idle timeout")
 	}
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("an idle stream must cool the target down")
 	}
 }
@@ -871,7 +872,7 @@ func TestClientLeavesDuringStream(t *testing.T) {
 	}
 	cancel()
 	g.Close() // waits for the handler to notice
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("a client leaving must not cool the target down")
 	}
 }
@@ -956,7 +957,7 @@ func TestStreamErrorIgnoresContent(t *testing.T) {
 	if got := g.reg.Snapshot().Recent[0].Error; got != "" {
 		t.Errorf("error = %q", got)
 	}
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("the target must not be cooled down")
 	}
 }
@@ -988,7 +989,7 @@ func TestStreamErrorIsRecorded(t *testing.T) {
 	if got := g.reg.Snapshot().Recent[0].Error; got != "upstream stream error" {
 		t.Errorf("error = %q", got)
 	}
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("the target must be cooled down")
 	}
 }
@@ -1276,7 +1277,7 @@ func TestForwardedClientErrorClass(t *testing.T) {
 	if c := snap.Service.Coverage["json"]; c.Total != 0 {
 		t.Errorf("an error status must stay out of the coverage: %+v", c)
 	}
-	if g.rt.Remaining(firstTarget) != 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) != 0 {
 		t.Error("a client error must not cool the target down")
 	}
 }
@@ -1315,7 +1316,7 @@ func TestStreamErrorThenClientLeaves(t *testing.T) {
 	if got := g.reg.Snapshot().Targets[0].Errors; got != 1 {
 		t.Errorf("errors = %d", got)
 	}
-	if g.rt.Remaining(firstTarget) == 0 {
+	if g.rt.Remaining(router.KeyOf(firstTarget)) == 0 {
 		t.Error("the target must be cooled down")
 	}
 }
@@ -2016,30 +2017,104 @@ func TestEarlyReplyStillGetsWholeBody(t *testing.T) {
 	}
 }
 
-// A redirect sends the body again through GetBody: the same bytes.
-func TestRedirectResendsSameBody(t *testing.T) {
-	var mu sync.Mutex
-	var bodies [][]byte
-	u := &upstream{Server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		bodies = append(bodies, b)
-		mu.Unlock()
-		if r.URL.Path == "/v1/chat/completions" {
-			http.Redirect(w, r, "/v1/moved", http.StatusTemporaryRedirect)
-			return
-		}
-		status(200, okBody)(w, r)
-	}))}
-	t.Cleanup(u.Close)
+// A redirect is never followed: the headers and the key must not reach
+// another destination. It is a failed attempt, before any byte to the client.
+func TestRedirectNotFollowed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		code     int
+		body     string
+		location func(other string) string
+	}{
+		{"302", http.StatusFound, req, func(o string) string { return o + "/steal?secret-loc" }},
+		{"307 streaming", http.StatusTemporaryRedirect, streamReq, func(o string) string { return o + "/steal?secret-loc" }},
+		// The client parses Location before asking whether to follow it, and
+		// its error would quote the value.
+		{"unparseable Location", http.StatusFound, req, func(string) string { return "http://%zz/secret-loc" }},
+		{"no Location", http.StatusFound, req, func(string) string { return "" }},
+		{"304", http.StatusNotModified, req, func(string) string { return "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stolen atomic.Int32
+			other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { stolen.Add(1) }))
+			t.Cleanup(other.Close)
+			first := fake(t, func(w http.ResponseWriter, r *http.Request) {
+				if loc := tc.location(other.URL); loc != "" {
+					w.Header().Set("Location", loc)
+				}
+				w.WriteHeader(tc.code)
+				io.WriteString(w, "secret-body")
+			})
+			second := fake(t, status(200, okBody))
+			g := start(t, "", true, first, second)
+			res, out := g.post(t, tc.body)
+			if res.StatusCode != 200 || out != okBody {
+				t.Fatalf("%d %s", res.StatusCode, out)
+			}
+			a := g.request(t).Attempts[0]
+			if a.Class != "redirect" || a.Status != tc.code || a.Error != strconv.Itoa(tc.code) {
+				t.Errorf("attempt = %+v", a)
+			}
+			if stolen.Load() != 0 {
+				t.Errorf("the redirect was followed %d times", stolen.Load())
+			}
+			if g.rt.Remaining(router.Key{Provider: "p0", Model: "real0"}) <= 0 {
+				t.Error("no cooldown after a redirect")
+			}
+		})
+	}
+}
+
+// With no other target the client gets a gateway error that says nothing about
+// where the provider pointed.
+func TestRedirectWithoutFailover(t *testing.T) {
+	u := fake(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://%zz/secret-loc")
+		w.WriteHeader(http.StatusFound)
+		io.WriteString(w, "secret-body")
+	})
 	g := start(t, "", false, u)
-	if res, out := g.post(t, req); res.StatusCode != 200 || out != okBody {
+	res, out := g.post(t, req)
+	if res.StatusCode != http.StatusBadGateway || strings.Contains(out, "secret") || res.Header.Get("Location") != "" {
+		t.Errorf("%d %s %q", res.StatusCode, out, res.Header.Get("Location"))
+	}
+}
+
+// A provider's headers go to that provider only, on every attempt, and do not
+// replace the ones the gateway sets.
+func TestProviderHeaders(t *testing.T) {
+	var got [2]atomic.Value
+	handler := func(i, code int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			got[i].Store(r.Header.Clone())
+			status(code, okBody)(w, r)
+		}
+	}
+	p0, p1 := fake(t, handler(0, 500)), fake(t, handler(1, 200))
+	t.Setenv("KEY_A", "secret-a")
+	cfg, err := config.Parse(fmt.Appendf(nil, `
+providers:
+  p0: {base_url: %s/v1, api_key_env: KEY_A, headers: {x-title: gollm, HTTP-Referer: "http://example.test"}}
+  p1: {base_url: %s/v1, api_key_env: KEY_A}
+aliases:
+  x: {failover: true, targets: [{provider: p0, model: a}, {provider: p1, model: b}]}
+`, p0.URL, p1.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := serve(t, func() *config.Config { return cfg })
+	if res, out := g.post(t, req); res.StatusCode != 200 {
 		t.Fatalf("%d %s", res.StatusCode, out)
 	}
-	mu.Lock() // the HTTP round trip is no happens-before edge for the race detector
-	defer mu.Unlock()
-	if len(bodies) != 2 || len(bodies[0]) == 0 || !bytes.Equal(bodies[0], bodies[1]) {
-		t.Errorf("bodies = %q", bodies)
+	h0, h1 := got[0].Load().(http.Header), got[1].Load().(http.Header)
+	if h0.Get("X-Title") != "gollm" || h0.Get("HTTP-Referer") != "http://example.test" {
+		t.Errorf("p0 got %v", h0)
+	}
+	if h0.Get("Authorization") != "Bearer secret-a" || h0.Get("Content-Type") != "application/json" {
+		t.Errorf("p0 got %v", h0)
+	}
+	if h1.Get("X-Title") != "" || h1.Get("HTTP-Referer") != "" {
+		t.Errorf("p1 got the headers of p0: %v", h1)
 	}
 }
 
@@ -2077,4 +2152,176 @@ func TestHeldBody(t *testing.T) {
 	}
 	var nilBody *heldBody
 	nilBody.release() // no panic
+}
+
+func TestAllCoolingResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second router.Cause
+		status int
+	}{
+		{"all rate limited", router.CauseRateLimit, http.StatusTooManyRequests},
+		{"mixed causes", router.CauseError, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := fake(t, status(200, okBody)), fake(t, status(200, okBody))
+			g := start(t, "    when_all_cooling: refuse\n", true, a, b)
+			g.rt.Cooldown(router.Key{Provider: "p0", Model: "real0"}, time.Now().Add(time.Hour), router.CauseRateLimit)
+			g.rt.Cooldown(router.Key{Provider: "p1", Model: "real1"}, time.Now().Add(9500*time.Millisecond), tc.second)
+			res, body := g.post(t, req)
+			if res.StatusCode != tc.status || !strings.Contains(body, `"code":"all_targets_cooling"`) {
+				t.Fatalf("%d %s", res.StatusCode, body)
+			}
+			if got := res.Header.Get("Retry-After"); got != "10" {
+				t.Errorf("Retry-After = %q, want 10", got)
+			}
+			if n := a.calls.Load() + b.calls.Load(); n != 0 {
+				t.Errorf("upstream calls = %d", n)
+			}
+			rec := g.request(t)
+			if rec.Outcome != metrics.OutcomeRejected || rec.Status != tc.status ||
+				rec.Reason != "all_targets_cooling" || rec.Alias != "x" || len(rec.Attempts) != 0 {
+				t.Errorf("request = %+v", rec)
+			}
+		})
+	}
+}
+
+func TestPassthroughDisabled(t *testing.T) {
+	up := fake(t, status(200, okBody))
+	g := start(t, "server: {passthrough: false}\n", true, up)
+	res, body := g.post(t, `{"model":"p0/real","messages":[]}`)
+	if res.StatusCode != 404 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	// The same answer as a model that does not exist.
+	_, missing := g.post(t, `{"model":"nope/real","messages":[]}`)
+	if want := strings.Replace(missing, "nope/real", "p0/real", 1); body != want {
+		t.Errorf("body = %s, want %s", body, want)
+	}
+	if strings.Contains(body, "provider/model") {
+		t.Errorf("body suggests direct names, which are disabled: %s", body)
+	}
+	if !strings.Contains(body, `"code":"model_not_found"`) {
+		t.Errorf("body = %s", body)
+	}
+	if n := up.calls.Load(); n != 0 {
+		t.Errorf("upstream calls = %d", n)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 404 || rec.Reason != "model_not_found" ||
+		len(rec.Attempts) != 0 || rec.Alias != "" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestCapabilities(t *testing.T) {
+	cases := []struct {
+		body   string
+		images bool
+		tools  bool
+	}{
+		{`{"tools":[{"type":"function"}]}`, false, true},
+		{`{"tools":[]}`, false, false},
+		{`{"messages":[{"content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`, true, false},
+		{`{"messages":[{"content":"image_url"}]}`, false, false},
+		{`{"messages":[{"content":[{"type":"text","text":"\"image_url\""}]}]}`, false, false},
+		{`{"tools":null,"messages":null}`, false, false},
+		{`{"tools": [ ] ,"messages": [ {"content" : [ {"type" : "image_url"} ]} ]}`, true, false},
+		{`{"tools":[ {"type":"function"} ],"messages":"bad"}`, false, true},
+		// Keys match exactly, unlike encoding/json struct fields.
+		{`{"messages":[{"content":[{"type":"text","text":"hi","Type":"image_url"}]}]}`, false, false},
+		{`{"messages":[{"content":[{"Type":"text","type":"image_url"}]}]}`, true, false},
+		{`{"messages":[{"Content":[{"type":"image_url"}]}]}`, false, false},
+		{`{"messages":[{"content":[{"type":"image\u005furl"}]}]}`, true, false},
+		{`{"messages":[{"cont\u0065nt":[{"typ\u0065":"image_url"}]}]}`, true, false},
+		// The last of duplicate keys counts, as in encoding/json.
+		{`{"messages":[{"content":[{"type":"image_url","type":"text"}]}]}`, false, false},
+		{`{"messages":[{"content":[{"type":"image_url"}],"content":"x"}]}`, false, false},
+		{`{"messages":[{"content":[{"type":["image_url"]},{"type":{"a":"image_url"}}]}]}`, false, false},
+		{`{"messages":[{"content":[{"text":"]}{[\"","type":"image_url"}]}]}`, true, false},
+		{`{"messages":[{"x":[1,{"a":"}"}],"content":[{"n":-1.5e3,"b":true,"z":null,"type":"image_url"}]}]}`, true, false},
+		{`{"messages":[1,"s",null,[],{"content":[1,null,"image_url",{"type":"image_url"}]}]}`, true, false},
+		{`{"messages":{"content":[{"type":"image_url"}]}}`, false, false},
+		{`{"messages":[{"role":"user"},{"content":[{"type":"text"},{"type":"image_url"}]}],"tools":[{}]}`, true, true},
+	}
+	for _, tc := range cases {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(tc.body), &fields); err != nil {
+			t.Fatal(err)
+		}
+		got := detectNeeds(fields)
+		if want := (router.Needs{Images: tc.images, Tools: tc.tools}); got != want {
+			t.Errorf("%s: %+v, want %+v", tc.body, got, want)
+		}
+	}
+}
+
+// declared runs a gateway with alias "x" on the given upstreams, each target
+// lacking the capabilities of the same index.
+func declared(t *testing.T, unsupported []string, ups ...*upstream) *gateway {
+	t.Helper()
+	var providers, targets strings.Builder
+	for i, u := range ups {
+		fmt.Fprintf(&providers, "  p%d: {base_url: %s/v1}\n", i, u.URL)
+		fmt.Fprintf(&targets, "      - {provider: p%d, model: real%d, unsupported: %s}\n", i, i, unsupported[i])
+	}
+	y := fmt.Sprintf("providers:\n%saliases:\n  x:\n    failover: true\n    targets:\n%s", providers.String(), targets.String())
+	cfg, err := config.Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return serve(t, func() *config.Config { return cfg })
+}
+
+const toolsReq = `{"model":"x","messages":[],"tools":[{"type":"function"}]}`
+
+func TestNoCompatibleTarget(t *testing.T) {
+	a, b := fake(t, status(200, okBody)), fake(t, status(200, okBody))
+	g := declared(t, []string{"[tools]", "[images, tools]"}, a, b)
+	res, body := g.post(t, toolsReq)
+	if res.StatusCode != 400 || !strings.Contains(body, `"code":"no_compatible_target"`) ||
+		!strings.Contains(body, `"type":"invalid_request_error"`) {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if n := a.calls.Load() + b.calls.Load(); n != 0 {
+		t.Errorf("upstream calls = %d", n)
+	}
+	rec := g.request(t)
+	if rec.Outcome != metrics.OutcomeRejected || rec.Status != 400 || rec.Reason != "no_compatible_target" ||
+		len(rec.Attempts) != 0 || rec.Alias != "x" {
+		t.Errorf("request = %+v", rec)
+	}
+}
+
+func TestIncompatibleTargetNotCalled(t *testing.T) {
+	a, b := fake(t, status(200, okBody)), fake(t, status(200, okBody))
+	g := declared(t, []string{"[tools]", "[]"}, a, b)
+	if res, body := g.post(t, toolsReq); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	// A request without tools still goes to the first target.
+	if res, body := g.post(t, req); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if a.calls.Load() != 1 || b.calls.Load() != 1 {
+		t.Errorf("calls = %d, %d, want 1, 1", a.calls.Load(), b.calls.Load())
+	}
+}
+
+func TestDetectNeedsDoesNotAllocate(t *testing.T) {
+	// Many messages and parts, and a long text: nothing is copied or kept.
+	many := strings.Repeat(`{},`, 10000)
+	body := `{"messages":[` + many + `{"role":"user","content":[` + many +
+		`{"type":"text","text":"` + strings.Repeat(`a\"`, 10000) + `"}]}],"tools":[{"type":"function"}]}`
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectNeeds(fields); got != (router.Needs{Tools: true}) {
+		t.Fatalf("needs = %+v", got)
+	}
+	if n := testing.AllocsPerRun(10, func() { detectNeeds(fields) }); n != 0 {
+		t.Errorf("allocations = %v, want 0", n)
+	}
 }

@@ -139,6 +139,12 @@ il ritardo aggiunto, p95 delle differenze a coppie con l'accesso diretto (`added
 | `0612546` (fine fase 3), Raspberry Pi 3, aarch64 | memtest: SSE, 50 stream, 200 KiB | 250 / 250 | picco 42,9 (25,4–44,2) | — | — | — | — | — | a riposo 7,0–7,2, dopo 15,4–44,2 |
 | `0612546` (fine fase 3), Raspberry Pi 3, aarch64 | memtest: SSE, 50 stream, 200 KiB, `GOMEMLIMIT=48MiB` | 250 / 250 | picco 33,2 (30,1–44,9) | — | — | — | — | — | a riposo 7,0–7,2, dopo 17,3–41,2 |
 | `0612546` (fine fase 3), Raspberry Pi 3, aarch64 | memtest: pressione, 50 prompt da 1 MiB, `max_concurrent: 10` | 10 / 10 accettate, 40 rifiutate | picco 41,9 | — | — | — | — | — | 1 esecuzione; dopo 30 s 42,0 |
+| `ce61558` (fine fase 3, v0.3.0) | memtest: SSE, 50 stream, 4 KiB | 150 / 150 | picco 26,1 (25,9–26,2) | — | — | — | — | — | a riposo 12,4, dopo 26,2; 3 esecuzioni |
+| `182dca9` (fase 4) | memtest: SSE, 50 stream, 4 KiB | 150 / 150 | picco 26,7 (25,5–26,7) | — | — | — | — | — | a riposo 12,6, dopo 26,8; 3 esecuzioni |
+| `ce61558` (fine fase 3, v0.3.0) | memtest: SSE, 50 stream, 200 KiB | 650 / 650 | picco 53,8 (51,3–55,1) | — | — | — | — | — | 13 esecuzioni |
+| `182dca9` (fase 4) | memtest: SSE, 50 stream, 200 KiB | 650 / 650 | picco 53,8 (52,4–55,0) | — | — | — | — | — | 13 esecuzioni |
+| `ce61558` (fine fase 3, v0.3.0) | loadtest: ok SSE, 10 client, `-poll-stats 1s` | 31200 / 31200 | fine 23,4 (23,2–23,8) | — | 1,32 (1,17–1,35) | 22,66 (22,58–22,72) | 223,1 (223,1–223,3) | 0,85 (0,76–0,85) / 0,53 (0,34–0,60) | RSS all'inizio 12,4; CPU 5,8 s; 3 esecuzioni |
+| `182dca9` (fase 4) | loadtest: ok SSE, 10 client, `-poll-stats 1s` | 31200 / 31200 | fine 23,0 (22,9–23,2) | — | 1,30 (1,27–1,39) | 22,64 (22,51–23,07) | 223,2 (223,0–223,9) | 0,88 (0,84–0,97) / 0,45 (0,42–1,01) | RSS all'inizio 12,4; CPU 6,0 s; 3 esecuzioni |
 
 ## Pause del GC
 
@@ -276,6 +282,22 @@ stream, il runtime non lo restituisce subito al sistema. La correzione serve agl
 che si sovrappongono a richieste nuove, non a questa prova. **Il criterio di uscita resta non
 raggiunto**: 54,1 MB senza `GOMEMLIMIT`, contro una soglia di 50 MiB che non cambia.
 
+## Fase 4
+
+Misure del 2026-12-22, stessa macchina. Si confrontano la fine della fase 3 (`ce61558`) e
+`182dca9`, l'ultimo commit di codice della fase 4, compilati con `make build`, con `memtest` e
+`loadtest` (invariati fra le due revisioni) eseguiti nella stessa sessione, alternando i due
+binari. Il `loadtest` usa `-mode sse -clients 10 -requests 5000 -chunk-delay 1ms -poll-stats 1s`:
+il riscaldamento (20 coppie per client) mette 200 richieste nel registro prima di misurare.
+
+- Nessuna risposta incompleta.
+- Picco con 4 KiB: 26,1 → 26,7 MB (+0,6), entro i +2 MiB.
+- Picco con 200 KiB: nelle prime 3 esecuzioni 52,5 (51,9–53,7) → 54,8 (53,4–54,9), cioè +2,3,
+  oltre la soglia; altre 10 esecuzioni per revisione danno 54,0 → 53,8, e tutte le 13 insieme
+  53,8 → 53,8. Lo scarto iniziale era variazione fra esecuzioni.
+- Richieste/s con `-poll-stats 1s`: 223,1 → 223,2, entro il 5%.
+- Il binario passa da 7,47 a 7,53 MiB (7896594 byte), entro gli 8.
+
 ## Limiti di queste misure
 
 - In modo JSON il simulatore di `loadtest` invia subito gli header e poi aspetta: `header_ms`
@@ -285,4 +307,5 @@ raggiunto**: 54,1 MB senza `GOMEMLIMIT`, contro una soglia di 50 MiB che non cam
 - Heap vivo, goroutine e connessioni non si leggono dall'esterno senza un endpoint di debug, che
   non c'è: resta una lacuna rispetto a P1. L'heap della tabella sopra viene dalla traccia del GC.
 - La prova di pressione sulla memoria (1 MiB con limite configurato) è nella sezione «Fase 3».
-- Sul Raspberry Pi 3 c'è solo la memoria della fase 3: i tempi di `loadtest` sul Pi non sono misurati.
+- Sul Raspberry Pi 3 c'è solo la memoria della fase 3: i tempi di `loadtest` sul Pi non sono misurati,
+  e la fase 4 non è stata misurata sul Pi.

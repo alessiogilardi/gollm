@@ -57,20 +57,41 @@ print(reply.choices[0].message.content)
 
 ## Endpoint
 
-| Endpoint | Cosa fa | Chiave del gateway |
+| Endpoint | Cosa fa | Chiave |
 |---|---|---|
-| `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se configurata |
-| `GET /v1/models` | Elenca gli alias | sì, se configurata |
+| `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se è configurata una chiave del gateway o dei client |
+| `GET /v1/models` | Elenca gli alias | sì, se è configurata una chiave del gateway o dei client |
 | `GET /healthz` | Risponde `{"status":"ok"}` | no |
-| `GET /stats` | Riepilogo del servizio, contatori, richieste recenti e 429 in JSON | no |
-| `GET /metrics` | Formato testuale Prometheus | no |
-| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, provider, modelli, 429 e richieste recenti con i tentativi espandibili | no |
+| `GET /readyz` | 200 `{"status":"ready"}` se ogni alias ha almeno un target raggiungibile con la chiave presente e fuori cooldown, altrimenti 503 (vedi [Prontezza](#prontezza-readyz)) | no |
+| `GET /stats` | Riepilogo del servizio, contatori, richieste recenti e 429 in JSON | solo quella del gateway, con `server.protect_monitoring` |
+| `GET /metrics` | Formato testuale Prometheus | solo quella del gateway, con `server.protect_monitoring` |
+| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, applicazioni, provider, modelli, 429 e richieste recenti con i tentativi espandibili. Se `/stats` è protetto chiede la chiave del gateway | no |
+
+### Prontezza (`/readyz`)
+
+`GET /healthz` dice che il processo risponde; `GET /readyz` dice se può servire i suoi alias.
+Risponde 200 `{"status":"ready"}` se ogni alias ha almeno un target raggiungibile con la chiave
+presente e fuori cooldown, altrimenti 503 con gli alias non serviti in ordine alfabetico:
+
+```json
+{"status":"not_ready","aliases":["fast"]}
+```
+
+La chiave è presente se la variabile di `api_key_env` non è vuota; un provider senza `api_key_env`
+non ne richiede. `unsupported` non conta. Per un alias `priority` senza `failover` conta solo il
+primo target, l'unico che le sue richieste possono raggiungere; per gli altri alias contano tutti i
+target dell'elenco. Il 503 per cooldown rientra da solo alla scadenza, anche senza nuove richieste, e
+compare anche per gli alias con `when_all_cooling: retry`, che intanto continuano a provare. Non
+serve una chiave, nemmeno con `server.protect_monitoring`, e la risposta non nomina provider,
+modelli o variabili. Il gateway non chiama i provider per rispondere.
 
 ### ID di richiesta (`X-Request-ID`)
 
 Ogni risposta di `POST /v1/chat/completions`, errori compresi (401 e 413 per esempio), porta in
 `X-Request-ID` un ID di 16 caratteri esadecimali generato dal gateway. È lo stesso che compare in
 `/stats` e nel log per richiesta; un `X-Request-ID` inviato dal client viene ignorato.
+Il messaggio di ogni errore generato dal gateway su quell'endpoint finisce con
+`(request <ID>)`, con lo stesso ID: basta copiare il messaggio per ritrovare la richiesta.
 
 Quando inoltra la risposta di un provider che manda `X-Request-Id`, il gateway lo riporta in
 `X-Upstream-Request-ID`, tagliato a 128 byte senza spezzare un carattere UTF-8: lo stesso valore
@@ -107,12 +128,18 @@ aliases:
 | `server.max_body_bytes` | 10 MiB | Oltre questa soglia risponde 413. |
 | `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. Questo rifiuto, come il 401 della chiave errata, arriva subito anche a un client che sta ancora inviando il corpo; se la richiesta ha un corpo, la risposta chiude la connessione. |
 | `server.body_timeout` | `30s` | Tempo massimo per ricevere il corpo della richiesta, da quando è ammessa. Allo scadere risponde 408 `body_timeout`, chiude la connessione e libera il posto. Deve essere positivo. |
+| `server.clients` | assente | Mappa nome → variabile con la chiave di quel client, per esempio `clients: {app1: APP1_KEY}`. Le richieste fatte con quella chiave portano il nome del client (vedi [Sicurezza](#sicurezza)). La chiave di `server.api_key_env`, se c'è, resta valida. Una variabile vuota, o due variabili con la stessa chiave, impediscono l'avvio e il reload. |
+| `server.protect_monitoring` | `false` | Se `true`, `/stats` e `/metrics` accettano solo la chiave di `server.api_key_env`, che diventa obbligatoria: senza chiave, con una chiave errata o con quella di un client rispondono 401 `invalid_api_key`. `/healthz`, `/readyz` e la pagina web restano liberi; la pagina chiede la chiave (vedi [Sicurezza](#sicurezza)). |
+| `server.passthrough` | `true` | Se `false`, un nome `provider/modello` riceve 404 `model_not_found`, la stessa risposta di un modello sconosciuto, senza chiamare nessun provider: si usano solo gli alias. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
 | `timeouts.first_data` | `30s` | Attesa dopo gli header fino al primo dato: in una risposta SSE (`text/event-stream`) il primo evento `data:`, altrimenti il primo byte del corpo, anche nelle risposte non in streaming. Deve essere positivo. |
 | `timeouts.idle` | `0s` (spento) | Silenzio massimo del provider fra due letture durante l'inoltro. Il tempo speso a scrivere al client non conta. Non può essere negativo. |
 | `cooldown.rate_limit` | `60s` | Dopo un 429 senza `Retry-After`. |
-| `cooldown.error` | `15s` | Dopo errore di rete, timeout (compreso `idle timeout`), 5xx, un errore dentro una risposta 200 (`upstream stream error`) o `no data before limit`. `0s` lo disattiva. |
+| `cooldown.error` | `15s` | Dopo errore di rete, timeout (compreso `idle timeout`), 5xx, 3xx (redirect), un errore dentro una risposta 200 (`upstream stream error`) o `no data before limit`. `0s` lo disattiva. |
+| `aliases.*.when_all_cooling` | `retry` | Cosa fare quando nessuna destinazione utilizzabile è fuori cooldown: `retry` ci prova comunque, `refuse` risponde subito `all_targets_cooling` (vedi [Strategia e failover](#strategia-e-failover)). |
+| `aliases.*.targets[].unsupported` | `[]` | Capacità che quella destinazione non supporta: `images`, `tools`. Una capacità non dichiarata resta sconosciuta e la destinazione la riceve (vedi [Capacità dichiarate](#capacità-dichiarate)). |
+| `providers.*.headers` | assente | Mappa nome → valore di header statici inviati a ogni richiesta verso quel provider, per esempio `headers: {X-Title: gollm}`. I nomi devono essere token HTTP, senza ripetizioni (maiuscole e minuscole non contano), e i valori senza caratteri di controllo (salvo la tabulazione). Non si possono impostare, qualunque sia la scrittura, `Authorization`, `Content-Type`, `Content-Length`, `Host`, `Connection`, `Transfer-Encoding`, `Upgrade`, `Te`, `Trailer`, `Keep-Alive`, `Proxy-Authorization`, `Proxy-Connection`, `Accept-Encoding` (il gateway inoltra le risposte senza decomprimerle), `Idempotency-Key` e `X-Idempotency-Key` (la stessa chiave su richieste indipendenti farebbe restituire al provider una risposta precedente, o rifiutare le successive) `X-Request-ID` (un provider che lo rimanda indietro ne copierebbe il valore in `/stats`, nel log e in `X-Upstream-Request-ID`), `Content-Encoding` ed `Expect` (il corpo e il suo invio li decide il gateway). I valori non compaiono in log, `/stats` o errori di validazione, che nominano solo l'header. |
 | `providers.*.include_usage` | `false` | Aggiunge `stream_options.include_usage` alle richieste in streaming. |
 | `providers.*.timeouts` | assente | Gli stessi campi di `timeouts`, solo per quel provider: ogni campo assente eredita quello globale, con le stesse regole; `idle: 0s` esplicito spegne l'idle per quel provider. Esempio: `timeouts: {first_data: 90s}`. |
 
@@ -136,13 +163,38 @@ una riga finisce con LF, CR o CRLF, e un BOM UTF-8 all'inizio dello stream viene
 
 | Strategia | `failover: false` | `failover: true` |
 |---|---|---|
-| `priority` | Sempre la prima destinazione, anche se è in cooldown. | Dalla prima disponibile, scendendo nella lista. |
+| `priority` | Sempre la prima destinazione; se è in cooldown decide `when_all_cooling`. | Dalla prima disponibile, scendendo nella lista. |
 | `round-robin` | Una destinazione a turno, saltando quelle in cooldown. | Come a sinistra, ma se fallisce prova le altre. |
 
-Con `failover: true`, se tutte le destinazioni sono in cooldown vengono riprovate comunque.
+Se tutte le destinazioni sono in cooldown, con `when_all_cooling: retry` (default) il gateway ci
+prova comunque: con `failover: true` le prova tutte, altrimenti solo quella di turno (per
+`priority`, la prima). Con `refuse` il gateway non chiama nessun provider e risponde subito con codice
+`all_targets_cooling`: `429` se sono tutte in cooldown per quota (429), altrimenti `503`, con
+`Retry-After` alla prima scadenza (in secondi, per eccesso, minimo 1).
+
+Un alias `priority` senza failover è vincolato alla prima destinazione: non passa mai a un'altra,
+quindi con `refuse` contano solo il cooldown e la causa della prima.
+
+#### Capacità dichiarate
+
+Una destinazione può dichiarare cosa non supporta con `unsupported: [images, tools]`. Prima di
+strategia e cooldown il gateway toglie le destinazioni che non possono servire la richiesta:
+
+- una richiesta **usa `tools`** se il campo `tools` è un array non vuoto (`"tools": []` non conta);
+- **usa `images`** se un messaggio ha `content` di tipo array con una parte di `type`
+  `image_url`. Si leggono solo i tipi delle parti: un testo che contiene `image_url` non conta.
+
+Il controllo avviene solo se almeno una destinazione dell'alias dichiara `unsupported`; per gli
+altri alias e per i nomi `provider/modello` il corpo non viene esaminato. Il cooldown e
+`when_all_cooling` considerano solo le destinazioni compatibili. Con `round-robin` le destinazioni
+compatibili si alternano, e le richieste con esigenze diverse (immagini, tools, entrambe, nessuna)
+hanno turni separati, così una non sbilancia l'altra. Se non ne resta nessuna, il
+gateway risponde `400` con codice `no_compatible_target` (`invalid_request_error`), senza chiamare
+nessun provider. Un alias vincolato (`priority` senza failover) con la prima destinazione
+incompatibile risponde `no_compatible_target`: non passa alla seconda.
 
 - **Si passa alla successiva** con errore di rete, timeout (degli header o del primo dato),
-  401, 403, 404, 408, 429, 5xx, risposta 2xx senza dati e chiave mancante.
+  3xx (vedi [Sicurezza](#sicurezza)), 401, 403, 404, 408, 429, 5xx, risposta 2xx senza dati e chiave mancante.
 - **Gli altri stati** (400 in particolare) tornano al client così come arrivano. Anche il `402`
   (credito esaurito, usato da OpenRouter) rientra in questo caso e **non** fa scattare il failover.
 - **Se falliscono tutti**, il client riceve `429` con `Retry-After` se erano tutti 429, `504` se
@@ -178,7 +230,7 @@ Con `--access-log` (spento di default) ogni richiesta a `/v1/chat/completions`, 
 scrive su stderr una riga `msg=request` con `id` (lo stesso di `X-Request-ID`), `alias`
 (`_passthrough` per una richiesta `provider/modello`, vuoto se la richiesta è stata rifiutata
 prima di conoscerlo: chiave errata, corpo non valido, modello sconosciuto), `client`
-(per ora vuoto), `outcome`, `status`, `duration_ms`, `first_byte_ms` (`<nil>` se al client non è
+(il nome del client, vuoto per la chiave del gateway o senza chiavi), `outcome`, `status`, `duration_ms`, `first_byte_ms` (`<nil>` se al client non è
 stato scritto nulla), il numero di tentativi (`attempts`) e, per ognuno, `attempt.N.provider`,
 `.model`, `.status`, `.class` e `.upstream_id`. La riga non contiene prompt, risposte o corpi
 d'errore. L'unico valore preso dagli header è `attempt.N.upstream_id`, l'`X-Request-Id` del
@@ -188,9 +240,32 @@ provider, utile per chiedere assistenza anche sui tentativi falliti.
 
 - Le chiavi stanno solo nelle variabili d'ambiente. Non compaiono in log, `/stats` o `/metrics`.
 - L'ascolto di default è `127.0.0.1:8080`.
-- Se ascolti sulla rete (`--listen 0.0.0.0:8080`) configura `server.api_key_env`. `/stats`,
-  `/metrics` e la pagina web restano aperti: mostrano provider, modelli e conteggi, mai chiavi
-  o contenuti.
+- Se ascolti sulla rete (`--listen 0.0.0.0:8080`) configura `server.api_key_env`. Di default
+  `/stats`, `/metrics` e la pagina web restano aperti: mostrano provider, modelli e conteggi, mai
+  chiavi o contenuti.
+- Con `server.protect_monitoring: true` `/stats` e `/metrics` accettano solo la chiave di
+  `server.api_key_env` (`Authorization: Bearer`), confrontata a tempo costante; la chiave di un
+  client riceve 401, come una chiave errata. Queste richieste non finiscono fra le richieste
+  recenti. `/healthz` e `/readyz` restano liberi, e così la pagina web, che non contiene dati: su un 401 di
+  `/stats` mostra un modulo con la chiave e smette di interrogare. La chiave inserita resta nel
+  `sessionStorage` della scheda (`gollmd-key`), o solo in memoria se il browser nega lo storage,
+  e parte come `Authorization: Bearer`; se viene rifiutata, o contiene caratteri che un header
+  non ammette, la pagina la cancella e mostra di nuovo il modulo.
+- Con `server.clients` ogni applicazione ha la sua chiave e il suo nome: `auth` accetta la
+  chiave di `server.api_key_env` (richiesta senza nome, contata come `_default`) o quella di un
+  client, confrontandola a tempo costante con tutte le chiavi configurate, senza fermarsi alla
+  prima uguale. Il confronto avviene fra digest SHA-256, così il tempo non rivela nemmeno la
+  lunghezza di una chiave, e una chiave vuota non è mai valida. Senza `server.api_key_env` e senza `server.clients` l'accesso resta libero.
+- Un nome di client non può essere vuoto, contenere `/` o iniziare con `_` (riservato a
+  `_default` e `_other`). Due client sulla stessa variabile, o un client sulla variabile di
+  `server.api_key_env`, sono un errore di configurazione. Due variabili diverse con la stessa
+  chiave, fra client o con `server.api_key_env`, fanno fallire avvio e reload: una chiave deve
+  indicare un solo client. I messaggi nominano le variabili, mai i valori.
+- Il gateway non segue i redirect dei provider, così la chiave e gli header configurati non
+  raggiungono un'altra destinazione. Una risposta 3xx è un tentativo fallito, con classe
+  `redirect` e cooldown `cooldown.error`, e si passa alla destinazione successiva (se l'alias ha
+  `failover`); il suo corpo e il suo `Location` vengono scartati. Se un provider ha cambiato
+  indirizzo, aggiorna `base_url`.
 - Il gateway parla HTTP. Fuori da una rete fidata mettici davanti un proxy con TLS.
 
 ## Contratto del sottoprocesso
@@ -442,10 +517,10 @@ Ogni richiesta finita ha un solo esito:
 | Esito | Quando |
 |---|---|
 | `success` | risposta completata |
-| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto o troppo lungo (`model_too_long`), corpo non arrivato in tempo (`body_timeout`), limite di concorrenza raggiunto (`gateway_busy`) |
+| `rejected` | rifiuto locale, senza tentativi: chiave errata, corpo non valido, modello sconosciuto o troppo lungo (`model_too_long`), corpo non arrivato in tempo (`body_timeout`), limite di concorrenza raggiunto (`gateway_busy`), destinazioni tutte in cooldown (`all_targets_cooling`), nessuna destinazione compatibile (`no_compatible_target`) |
 | `upstream_error` | tutte le destinazioni fallite, oppure uno stato che non fa scattare il failover (per esempio 400) inoltrato dal provider |
 | `timeout` | tutte le destinazioni fallite per timeout |
-| `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx o 3xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |
+| `canceled` | il client se ne va prima della fine, anche mentre invia il corpo (riceve comunque il 400 `bad_body`, se può ancora leggere); il tentativo in corso, se c'è, è registrato senza errore, salvo uno stato inoltrato pari o superiore a 400, che conta in `gollm_errors_total`. Un client che chiude dopo l'ultimo byte di una risposta completa non la rende `canceled`: resta `success` se lo stato è 2xx, `upstream_error` se è un 4xx inoltrato. Lo stesso dopo un errore dentro lo stream già inoltrato: resta `interrupted` |
 | `interrupted` | risposta fallita dopo l'invio dello stato: stream interrotto, `idle timeout` o errore dentro una risposta 2xx |
 
 Le metriche Prometheus delle richieste:
@@ -463,6 +538,9 @@ La label `alias` è un alias configurato, oppure `_passthrough` (richiesta `prov
 valori diversi. Un alias tolto con un reload conserva i suoi contatori fino al riavvio. Gli ID di
 richiesta non compaiono mai nelle label.
 
+Nessuna metrica Prometheus ha una label `client`: i conteggi per client si leggono solo in
+`/stats` (campo `clients`) e nella dashboard.
+
 I token di una richiesta sono la somma dei soli conteggi noti. Ogni tentativo dice in `usage` se
 il provider li ha comunicati entrambi (`reported`), solo in parte (`partial`, anche con un oggetto
 `usage` vuoto) o per nulla (`missing`). La richiesta ha `usage_partial: true` se un tentativo che
@@ -475,12 +553,15 @@ Accanto ai campi di sempre (`uptime_seconds`, `providers`, `targets`, `recent`, 
 | Campo | Contenuto |
 |---|---|
 | `service` | `inflight`, `outcomes` (richieste per esito), `failovers`, `p95_total_ms` e `p95_first_byte_ms` sugli ultimi 100 campioni, `window` (campioni dietro a `p95_total_ms`), `usage_coverage` (`json` e `sse`, ciascuno `{reported, total}`) |
-| `requests` | le ultime 100 richieste finite, la più recente prima: `id`, `time`, `alias`, `client` (assente fino a quando le chiavi avranno un nome), `stream`, `outcome`, `reason` (il codice di un rifiuto locale), `status`, `duration_ms`, `first_byte_ms` (`null` se non è stato scritto nulla), `prompt_tokens`, `completion_tokens`, `usage_partial` e `attempts` |
+| `requests` | le ultime 100 richieste finite, la più recente prima: `id`, `time`, `alias`, `client` (il nome del client, assente per la chiave del gateway o senza chiavi), `stream`, `outcome`, `reason` (il codice di un rifiuto locale), `status`, `duration_ms`, `first_byte_ms` (`null` se non è stato scritto nulla), `prompt_tokens`, `completion_tokens`, `usage_partial` e `attempts` |
 | `evicted_requests` | quante richieste sono uscite da `requests` per far posto alle nuove |
+| `clients` | una riga per client, in ordine di nome: `name`, `requests`, `outcomes` (richieste per esito), `prompt_tokens`, `completion_tokens`. `_default` raccoglie le richieste con la chiave del gateway o senza chiave (compresi i rifiuti per chiave errata); oltre 50 nomi le altre finiscono in `_other`. La dashboard le mostra nella sezione "Applicazioni" |
+| `targets[].cooldown_active` | `true` se il target è in cooldown adesso, secondo il router |
+| `targets[].cooldown_until` | fine del cooldown in corso (assente se non c'è); la riga aggregata `_other` non lo mostra. `last_cooldown_until` è l'ultimo cooldown registrato, anche se già scaduto: la scadenza in vigore è quella di `cooldown_until` e `cooldown_active`, che vengono dal router |
 
 I tentativi, in `requests[].attempts`, `recent` e `rate_limits`, hanno in più `seq` (da 1 dentro
 la richiesta), `upstream_id` (l'`X-Request-Id` del provider, al massimo 128 byte), `prompt_known`, `completion_known`,
-`usage` e, se non sono riusciti, `class`: `rate_limited`, `http_4xx`, `http_5xx`,
+`usage` e, se non sono riusciti, `class`: `rate_limited`, `http_4xx`, `http_5xx`, `redirect`,
 `timeout_header`, `timeout_first_data`, `timeout_idle`, `network`, `missing_key`,
 `stream_interrupted`, `stream_error` o `canceled`. Nei tentativi di una richiesta
 `provider/modello` il campo `alias` è assente. Un tentativo che fallisce dopo gli header (timeout

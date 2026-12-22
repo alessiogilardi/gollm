@@ -18,7 +18,7 @@ const (
 	recentSize = 100 // recent attempts and recent 429s kept
 	windowSize = 100 // latency samples per target
 	maxTargets = 200 // passthrough model names come from clients
-	overflow   = "_other"
+	Overflow   = "_other"
 )
 
 // Attempt is one call to an upstream target. It never contains keys or content.
@@ -57,6 +57,11 @@ type Target struct {
 	LatencyAvgMS     float64    `json:"latency_avg_ms"`
 	LatencyP95MS     float64    `json:"latency_p95_ms"`
 	CooldownUntil    *time.Time `json:"last_cooldown_until,omitempty"`
+
+	// The router's cooldown in force, filled in by /stats: the registry leaves
+	// these two empty.
+	CooldownActive      bool       `json:"cooldown_active"`
+	ActiveCooldownUntil *time.Time `json:"cooldown_until,omitempty"`
 }
 
 // Snapshot is a consistent copy of all the data, newest entries first.
@@ -68,6 +73,7 @@ type Snapshot struct {
 	Service         Service   `json:"service"`
 	Requests        []Request `json:"requests"`
 	EvictedRequests int64     `json:"evicted_requests"`
+	Clients         []Client  `json:"clients"`
 }
 
 type key struct{ provider, model string }
@@ -118,6 +124,7 @@ type Registry struct {
 	durations  ring[time.Duration]
 	firstBytes ring[time.Duration]
 	aliases    map[string]*aliasCounters
+	clients    map[string]*Client
 }
 
 // New returns an empty Registry.
@@ -127,6 +134,7 @@ func New() *Registry {
 		outcomes: map[Outcome]int64{},
 		coverage: map[string]Coverage{"json": {}, "sse": {}},
 		aliases:  map[string]*aliasCounters{},
+		clients:  map[string]*Client{},
 	}
 }
 
@@ -136,8 +144,8 @@ func (r *Registry) target(provider, model string) *counters {
 	if c, ok := r.targets[k]; ok {
 		return c
 	}
-	if len(r.targets) >= maxTargets && model != overflow {
-		return r.target(provider, overflow)
+	if len(r.targets) >= maxTargets && model != Overflow {
+		return r.target(provider, Overflow)
 	}
 	c := &counters{Target: Target{Provider: provider, Model: model}}
 	r.targets[k] = c
@@ -186,6 +194,7 @@ func (r *Registry) Snapshot() Snapshot {
 		Service:         r.service(),
 		Requests:        r.recentRequests(),
 		EvictedRequests: r.evicted,
+		Clients:         r.clientList(),
 	}
 }
 

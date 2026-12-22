@@ -16,13 +16,22 @@
   .cut { color: #b60; font-style: italic; }
   td { vertical-align: top; }
   summary { cursor: pointer; }
+  form input { margin: 0 .5rem; }
 </style>
 </head>
 <body>
 <h1>gollmd</h1>
 <p id="status">caricamento…</p>
+<form id="login" hidden>
+  <label for="key">Chiave del gateway</label>
+  <input id="key" type="password" autocomplete="current-password" required>
+  <button type="submit">Accedi</button>
+</form>
+<div id="data">
 <h2>Servizio</h2>
 <div class="scroll"><table id="service"></table></div>
+<h2>Applicazioni</h2>
+<div class="scroll"><table id="clients"></table></div>
 <h2>Provider</h2>
 <p id="providers"></p>
 <h2>Modelli</h2>
@@ -31,6 +40,7 @@
 <div class="scroll"><table id="limits"></table></div>
 <h2>Richieste recenti</h2>
 <div class="scroll"><table id="requests"></table></div>
+</div>
 <script>
 const $ = id => document.getElementById(id);
 const time = t => t ? new Date(t).toLocaleTimeString() : "";
@@ -85,6 +95,17 @@ function serviceRows(v, uptime) {
   ].map(cells => ({ cells }));
 }
 
+// _default holds the requests with the gateway key or with no key at all.
+const clientNames = { _default: "predefinita", _other: "altre" };
+
+function clientRows(clients) {
+  return (clients || []).map(c => ({ cells: [
+    (Object.hasOwn(clientNames, c.name) ? clientNames[c.name] : c.name), c.requests,
+    Object.entries(outcomes).filter(([k]) => c.outcomes[k]).map(([k, name]) => name + " " + c.outcomes[k]).join(", "),
+    c.prompt_tokens, c.completion_tokens,
+  ] }));
+}
+
 function attemptLine(a) {
   const tokens = (a.prompt_known ? a.prompt_tokens : "n.d.") + " / " + (a.completion_known ? a.completion_tokens : "n.d.");
   const line = document.createElement("div");
@@ -130,18 +151,73 @@ function requestTable(requests) {
     ] })));
 }
 
+// With server.protect_monitoring /stats needs the gateway key. It is kept in
+// sessionStorage, so it goes away with the tab and survives a reload. The copy
+// in memory comes first, so the key entered works even if storage fails.
+const keyName = "gollmd-key";
+let memoryKey = null;
+const store = {
+  get() {
+    if (memoryKey !== null) return memoryKey;
+    try { return sessionStorage.getItem(keyName); } catch { return null; }
+  },
+  set(k) { memoryKey = k; try { sessionStorage.setItem(keyName, k); } catch {} },
+  clear() { memoryKey = null; try { sessionStorage.removeItem(keyName); } catch {} },
+};
+// The key goes in a header as printable ASCII, spaces included: anything else
+// would make fetch fail before sending, with no 401 to bring the form back.
+const validKey = k => /^[\x20-\x7e]+$/.test(k);
+
+// showLogin hides the data and stops the polling until a key is entered.
+function showLogin(rejected) {
+  store.clear();
+  $("data").hidden = true;
+  for (const t of $("data").querySelectorAll("table")) t.replaceChildren();
+  $("providers").textContent = "";
+  $("status").textContent = rejected ? "chiave non valida" : "accesso richiesto";
+  $("login").hidden = false;
+  $("key").value = "";
+  $("key").focus();
+}
+
+$("login").addEventListener("submit", e => {
+  e.preventDefault();
+  const key = $("key").value.trim();
+  if (!validKey(key)) {
+    showLogin(true);
+    return;
+  }
+  store.set(key);
+  $("key").value = "";
+  $("login").hidden = true;
+  $("status").textContent = "caricamento…";
+  refresh();
+});
+
 async function refresh() {
   try {
-    const s = await (await fetch("stats")).json();
+    const key = store.get();
+    if (key !== null && !validKey(key)) {
+      showLogin(true);
+      return;
+    }
+    const res = await fetch("stats", key ? { headers: { Authorization: "Bearer " + key } } : {});
+    if (res.status === 401) {
+      showLogin(key !== null);
+      return;
+    }
+    const s = await res.json();
+    $("data").hidden = false;
     $("status").textContent = "aggiornato alle " + time(Date.now());
     table("service", ["dato", "valore"], serviceRows(s.service, s.uptime_seconds));
+    table("clients", ["applicazione", "richieste", "esiti", "token in", "token out"], clientRows(s.clients));
     $("providers").textContent = s.providers
       .map(p => p.name + (p.key_set ? "" : " (chiave mancante)")).join(", ");
     table("targets",
       ["provider", "modello", "richieste", "errori", "429", "token in", "token out", "media ms", "p95 ms", "cooldown fino a"],
       s.targets.map(t => ({ cells: [t.provider, t.model, t.requests, t.errors, t.rate_limited,
         t.prompt_tokens, t.completion_tokens, Math.round(t.latency_avg_ms), Math.round(t.latency_p95_ms),
-        time(t.last_cooldown_until)] })));
+        time(t.cooldown_until)] })));
     table("limits", attemptHeads, s.rate_limits.map(attemptRow));
     requestTable(s.requests);
   } catch (e) {

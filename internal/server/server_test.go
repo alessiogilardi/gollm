@@ -20,7 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alessiogilardi/gollm/internal/config"
 	"github.com/alessiogilardi/gollm/internal/metrics"
+	"github.com/alessiogilardi/gollm/internal/router"
 )
 
 func writeConfig(t *testing.T, path, body string) {
@@ -197,6 +199,7 @@ type statsView struct {
 		Outcome     string            `json:"outcome"`
 		Status      int               `json:"status"`
 		Reason      string            `json:"reason"`
+		Client      string            `json:"client"`
 		FirstByteMS *int64            `json:"first_byte_ms"`
 		Attempts    []json.RawMessage `json:"attempts"`
 	} `json:"requests"`
@@ -211,9 +214,15 @@ var outcomes = map[string]bool{
 // that every recorded outcome is a known one.
 func readStats(t *testing.T, base string, n int) statsView {
 	t.Helper()
+	return readStatsWith(t, base, "", n)
+}
+
+// readStatsWith is readStats for a /stats that needs key.
+func readStatsWith(t *testing.T, base, key string, n int) statsView {
+	t.Helper()
 	var st statsView
 	for deadline := time.Now().Add(2 * time.Second); ; {
-		_, body := get(t, base+"/stats", "")
+		_, body := get(t, base+"/stats", key)
 		st = statsView{}
 		if err := json.Unmarshal([]byte(body), &st); err != nil {
 			t.Fatal(err)
@@ -693,13 +702,22 @@ func TestDashboardSections(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("status = %d, want 200", status)
 	}
-	for _, id := range []string{`id="service"`, `id="requests"`} {
+	for _, id := range []string{`id="service"`, `id="requests"`, `id="clients"`, "Applicazioni"} {
 		if !strings.Contains(page, id) {
 			t.Errorf("page does not contain %s", id)
 		}
 	}
 	if regexp.MustCompile(`\.innerHTML\s*=`).MatchString(page) {
 		t.Error("page assigns innerHTML: client data must go through textContent")
+	}
+	// The login for a protected /stats.
+	for _, want := range []string{`<form id="login"`, `type="password"`, "Accedi", `"gollmd-key"`,
+		"sessionStorage", `"Bearer "`, "401",
+		// A client named "constructor" must not resolve a prototype property.
+		"Object.hasOwn(clientNames"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page does not contain %s", want)
+		}
 	}
 }
 
@@ -946,6 +964,12 @@ func TestLimitLoweredByReload(t *testing.T) {
 // stops. It returns the response, read whole, and how long it took.
 func stalledUpload(t *testing.T, base, key string) (*http.Response, string, net.Conn, time.Duration) {
 	t.Helper()
+	return stalledRequest(t, base, "POST /v1/chat/completions", key)
+}
+
+// stalledRequest is stalledUpload for any method and path.
+func stalledRequest(t *testing.T, base, route, key string) (*http.Response, string, net.Conn, time.Duration) {
+	t.Helper()
 	const body = `{"model":"fast","messages":[]}`
 	conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
 	if err != nil {
@@ -957,8 +981,8 @@ func stalledUpload(t *testing.T, base, key string) (*http.Response, string, net.
 		auth = "Authorization: Bearer " + key + "\r\n"
 	}
 	started := time.Now()
-	fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-		auth, len(body), body[:len(body)/2])
+	fmt.Fprintf(conn, "%s HTTP/1.1\r\nHost: x\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		route, auth, len(body), body[:len(body)/2])
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	br := bufio.NewReader(conn)
 	res, err := http.ReadResponse(br, nil)
@@ -1042,4 +1066,526 @@ func TestEarlyRefusalsDoNotWaitForBody(t *testing.T) {
 		t.Errorf("503 after %v", d)
 	}
 	wantClosedWithin(t, conn, 3*time.Second)
+}
+
+// /stats shows the router's cooldowns, not the last one the metrics saw.
+func TestStatsCooldownActive(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); !strings.Contains(string(body), `"real"`) {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{}`)
+	}))
+	defer up.Close()
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	s, ts, _ := setup(t, fmt.Sprintf(`
+providers:
+  p: {base_url: %s, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  fast: {failover: true, targets: [{provider: p, model: limited}, {provider: p, model: real}]}
+`, up.URL))
+	chat(t, ts.URL, "", `{"model":"fast"}`)
+	// A client may name the aggregated row itself: it still shows no cooldown.
+	chat(t, ts.URL, "", `{"model":"p/_other"}`)
+	readStats(t, ts.URL, 2)
+
+	_, body := get(t, ts.URL+"/stats", "")
+	var st struct {
+		Targets []map[string]any `json:"targets"`
+	}
+	if err := json.Unmarshal([]byte(body), &st); err != nil {
+		t.Fatal(err)
+	}
+	rows := map[any]map[string]any{}
+	for _, row := range st.Targets {
+		rows[row["model"]] = row
+	}
+	want, ok := s.router.Cooldowns()[router.Key{Provider: "p", Model: "limited"}]
+	if !ok {
+		t.Fatal("the router has no cooldown for p/limited")
+	}
+	until, _ := rows["limited"]["cooldown_until"].(string)
+	got, err := time.Parse(time.RFC3339Nano, until)
+	if rows["limited"]["cooldown_active"] != true || err != nil || got.Unix() != want.Unix() {
+		t.Errorf("limited = %v, want an active cooldown until %v", rows["limited"], want)
+	}
+	for _, model := range []string{"real", "_other"} {
+		row := rows[model]
+		if row == nil || row["cooldown_active"] != false || row["cooldown_until"] != nil {
+			t.Errorf("%s = %v, want no active cooldown", model, row)
+		}
+	}
+}
+
+const clientsConfig = "server: {api_key_env: TEST_GATEWAY_KEY, clients: {app1: TEST_CLIENT_KEY1, app2: TEST_CLIENT_KEY2}}"
+
+func setClientKeys(t *testing.T, gateway, key1, key2 string) {
+	t.Helper()
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	t.Setenv("TEST_GATEWAY_KEY", gateway)
+	t.Setenv("TEST_CLIENT_KEY1", key1)
+	t.Setenv("TEST_CLIENT_KEY2", key2)
+}
+
+func TestDuplicateSecretsRejected(t *testing.T) {
+	cases := []struct {
+		name, gateway, key1, key2 string
+		vars                      []string
+	}{
+		{"two clients", "gw-secret", "dup-secret", "dup-secret", []string{"TEST_CLIENT_KEY1", "TEST_CLIENT_KEY2"}},
+		{"client and gateway", "dup-secret", "dup-secret", "other-secret", []string{"TEST_CLIENT_KEY1", "TEST_GATEWAY_KEY"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wantErr := func(err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				for _, v := range c.vars {
+					if !strings.Contains(err.Error(), v) {
+						t.Errorf("error %q does not name %s", err, v)
+					}
+				}
+				if strings.Contains(err.Error(), "secret") {
+					t.Errorf("error %q shows a value", err)
+				}
+			}
+			setClientKeys(t, c.gateway, c.key1, c.key2)
+			path := filepath.Join(t.TempDir(), "c.yaml")
+			writeConfig(t, path, yamlFor("http://up.test", "fast", clientsConfig))
+			_, err := New(path)
+			wantErr(err)
+
+			// A reload into the same state fails and keeps the previous config.
+			writeConfig(t, path, yamlFor("http://up.test", "old", "server: {api_key_env: TEST_GATEWAY_KEY}"))
+			s, err := New(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeConfig(t, path, yamlFor("http://up.test", "new", clientsConfig))
+			wantErr(s.Reload())
+			if _, ok := s.Config().Aliases["old"]; !ok || len(s.Config().Server.Clients) != 0 {
+				t.Errorf("a failed reload changed the config: %+v", s.Config())
+			}
+		})
+	}
+}
+
+func TestEmptyClientKeyFails(t *testing.T) {
+	setClientKeys(t, "gw-secret", "", "two-secret")
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	writeConfig(t, path, yamlFor("http://up.test", "fast", clientsConfig))
+	if _, err := New(path); err == nil || !strings.Contains(err.Error(), "TEST_CLIENT_KEY1") {
+		t.Fatalf("err = %v, want one naming TEST_CLIENT_KEY1", err)
+	}
+}
+
+func TestClientNames(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "x", clientsConfig))
+
+	cases := []struct {
+		key, client string
+		status      int
+	}{
+		{"one-secret", "app1", 200},
+		{"two-secret", "app2", 200},
+		{"gw-secret", "", 200},
+		{"unknown-secret", "", 401},
+		{"", "", 401},
+	}
+	for i, c := range cases {
+		res, body := chat(t, ts.URL, c.key, `{"model":"x"}`)
+		if res.StatusCode != c.status {
+			t.Errorf("key %q: %d %s", c.key, res.StatusCode, body)
+		}
+		if r := readStats(t, ts.URL, i+1).Requests[0]; r.Client != c.client {
+			t.Errorf("key %q: client %q, want %q", c.key, r.Client, c.client)
+		}
+	}
+	// Client keys also list the models.
+	if code, _ := get(t, ts.URL+"/v1/models", "one-secret"); code != 200 {
+		t.Errorf("models with a client key: %d", code)
+	}
+	if _, body := get(t, ts.URL+"/stats", ""); strings.Contains(body, "secret") {
+		t.Errorf("stats shows a key: %s", body)
+	}
+}
+
+func TestClientNamesWithoutKeys(t *testing.T) {
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "x", ""))
+	if res, _ := chat(t, ts.URL, "anything", `{"model":"x"}`); res.StatusCode != 200 {
+		t.Fatalf("open access: %d", res.StatusCode)
+	}
+	if r := readStats(t, ts.URL, 1).Requests[0]; r.Client != "" {
+		t.Errorf("client = %q", r.Client)
+	}
+}
+
+func TestClientsInStats(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "x", clientsConfig))
+	chat(t, ts.URL, "one-secret", `{"model":"x"}`)
+	chat(t, ts.URL, "one-secret", `{"model":"nope"}`)
+	chat(t, ts.URL, "gw-secret", `{"model":"x"}`)
+	readStats(t, ts.URL, 3)
+
+	_, body := get(t, ts.URL+"/stats", "")
+	var st struct {
+		Clients []struct {
+			Name             string           `json:"name"`
+			Requests         int64            `json:"requests"`
+			Outcomes         map[string]int64 `json:"outcomes"`
+			PromptTokens     int64            `json:"prompt_tokens"`
+			CompletionTokens int64            `json:"completion_tokens"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal([]byte(body), &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Clients) != 2 {
+		t.Fatalf("clients = %+v", st.Clients)
+	}
+	def, app := st.Clients[0], st.Clients[1]
+	if def.Name != "_default" || def.Requests != 1 || def.Outcomes["success"] != 1 ||
+		def.PromptTokens != 1 || def.CompletionTokens != 1 {
+		t.Errorf("_default = %+v", def)
+	}
+	if app.Name != "app1" || app.Requests != 2 || app.Outcomes["success"] != 1 ||
+		app.Outcomes["rejected"] != 1 || app.PromptTokens != 1 || app.CompletionTokens != 1 {
+		t.Errorf("app1 = %+v", app)
+	}
+}
+
+const protectedConfig = "server: {api_key_env: TEST_GATEWAY_KEY, protect_monitoring: true, clients: {app1: TEST_CLIENT_KEY1, app2: TEST_CLIENT_KEY2}}"
+
+func TestMonitoringProtected(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "uniquealias", protectedConfig))
+	if res, _ := chat(t, ts.URL, "one-secret", `{"model":"uniquealias"}`); res.StatusCode != 200 {
+		t.Fatalf("chat: %d", res.StatusCode)
+	}
+
+	for _, path := range []string{"/stats", "/metrics"} {
+		for _, key := range []string{"", "wrong-secret", "one-secret", "two-secret"} {
+			code, body := get(t, ts.URL+path, key)
+			if code != 401 || !strings.Contains(body, "invalid_api_key") || strings.Contains(body, "uniquealias") {
+				t.Errorf("%s with key %q: %d %s", path, key, code, body)
+			}
+		}
+		if code, body := get(t, ts.URL+path, "gw-secret"); code != 200 || !strings.Contains(body, "uniquealias") {
+			t.Errorf("%s with the gateway key: %d %s", path, code, body)
+		}
+	}
+	for _, path := range []string{"/", "/healthz", "/readyz"} {
+		code, body := get(t, ts.URL+path, "")
+		if code != 200 || strings.Contains(body, "uniquealias") || strings.Contains(body, "app1") {
+			t.Errorf("%s: %d %s", path, code, body)
+		}
+	}
+	// Monitoring requests are not chat requests: the ring holds only the chat.
+	if r := readStatsWith(t, ts.URL, "gw-secret", 1).Requests[0]; r.Client != "app1" {
+		t.Errorf("request = %+v", r)
+	}
+}
+
+func TestMonitoringOpenByDefault(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "uniquealias", clientsConfig))
+	for _, path := range []string{"/stats", "/metrics", "/", "/healthz", "/readyz"} {
+		for _, key := range []string{"", "wrong-secret", "one-secret", "gw-secret"} {
+			if code, _ := get(t, ts.URL+path, key); code != 200 {
+				t.Errorf("%s with key %q: %d", path, key, code)
+			}
+		}
+	}
+}
+
+// wantReady asks /readyz without a key and compares status and body exactly.
+func wantReady(t *testing.T, base string, code int, body string) {
+	t.Helper()
+	if got, b := get(t, base+"/readyz", ""); got != code || b != body+"\n" {
+		t.Errorf("/readyz = %d %s, want %d %s", got, b, code, body)
+	}
+}
+
+func TestReadyz(t *testing.T) {
+	const ready = `{"status":"ready"}`
+
+	t.Run("every key set", func(t *testing.T) {
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		t.Setenv("TEST_GATEWAY_KEY", "gw-secret")
+		// A keyless provider has its key by definition.
+		_, ts, _ := setup(t, `
+server: {api_key_env: TEST_GATEWAY_KEY}
+providers:
+  p: {base_url: http://up.test, api_key_env: TEST_PROVIDER_KEY}
+  local: {base_url: http://local.test}
+aliases:
+  fast: {targets: [{provider: p, model: real}]}
+  home: {targets: [{provider: local, model: real}]}
+`)
+		wantReady(t, ts.URL, 200, ready)
+	})
+
+	t.Run("key missing", func(t *testing.T) {
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		// Blank counts as unset, as it does for the proxy.
+		t.Setenv("TEST_OTHER_KEY", "  ")
+		_, ts, _ := setup(t, `
+providers:
+  secretprovider: {base_url: http://up.test, api_key_env: TEST_OTHER_KEY}
+  p: {base_url: http://up.test, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  slow: {targets: [{provider: secretprovider, model: secretmodel}]}
+  fast: {targets: [{provider: secretprovider, model: secretmodel}]}
+  ok: {targets: [{provider: p, model: real}]}
+`)
+		// The exact body holds no provider, model or variable name.
+		wantReady(t, ts.URL, 503, `{"status":"not_ready","aliases":["fast","slow"]}`)
+		// The variables are read at every call.
+		t.Setenv("TEST_OTHER_KEY", "k")
+		wantReady(t, ts.URL, 200, ready)
+	})
+
+	t.Run("one usable target of two", func(t *testing.T) {
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		t.Setenv("TEST_OTHER_KEY", "")
+		_, ts, _ := setup(t, `
+providers:
+  nokey: {base_url: http://up.test, api_key_env: TEST_OTHER_KEY}
+  p: {base_url: http://up.test, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  fast: {failover: true, targets: [{provider: nokey, model: a}, {provider: p, model: b}]}
+`)
+		wantReady(t, ts.URL, 200, ready)
+	})
+
+	// priority without failover only ever uses the first target.
+	t.Run("pinned alias", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(up.Close)
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		t.Setenv("TEST_OTHER_KEY", "")
+		_, ts, _ := setup(t, fmt.Sprintf(`
+providers:
+  nokey: {base_url: %[1]s, api_key_env: TEST_OTHER_KEY}
+  p: {base_url: %[1]s, api_key_env: TEST_PROVIDER_KEY}
+aliases:
+  keyless: {targets: [{provider: nokey, model: a}, {provider: p, model: b}]}
+  cooling: {targets: [{provider: p, model: cooled}, {provider: p, model: b}]}
+  usable: {targets: [{provider: p, model: c}, {provider: nokey, model: a}]}
+`, up.URL))
+		chat(t, ts.URL, "", `{"model":"cooling"}`)
+		wantReady(t, ts.URL, 503, `{"status":"not_ready","aliases":["cooling","keyless"]}`)
+	})
+
+	t.Run("cooldown", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(up.Close)
+		t.Setenv("TEST_PROVIDER_KEY", "k")
+		_, ts, _ := setup(t, yamlFor(up.URL, "fast", "cooldown: {error: 100ms}"))
+		chat(t, ts.URL, "", `{"model":"fast"}`)
+		wantReady(t, ts.URL, 503, `{"status":"not_ready","aliases":["fast"]}`)
+		// Real time: the router's clock is out of reach from here.
+		time.Sleep(150 * time.Millisecond)
+		wantReady(t, ts.URL, 200, ready)
+	})
+}
+
+// An empty bearer never matches, even if a key variable becomes empty after
+// the checks made at load time.
+func TestEmptyBearerRejected(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor(okUpstream(t).URL, "x", protectedConfig))
+	t.Setenv("TEST_GATEWAY_KEY", "")
+	t.Setenv("TEST_CLIENT_KEY1", "")
+	for _, path := range []string{"/v1/models", "/stats", "/metrics"} {
+		req, _ := http.NewRequest("GET", ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer ")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 401 {
+			t.Errorf("%s with an empty bearer: %d", path, res.StatusCode)
+		}
+	}
+	if res, _ := chat(t, ts.URL, "", `{"model":"x"}`); res.StatusCode != 401 {
+		t.Errorf("chat without key: %d", res.StatusCode)
+	}
+}
+
+// The digests stay on the stack. Converting a key longer than 32 bytes to
+// bytes still allocates, as it did before the digests.
+func TestClientForDoesNotAllocate(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	s, _, _ := setup(t, yamlFor("http://up.test", "x", clientsConfig))
+	cfg := s.Config()
+	key := strings.Repeat("k", 32)
+	if n := testing.AllocsPerRun(100, func() { s.clientFor(key, cfg) }); n != 0 {
+		t.Errorf("clientFor allocates %v times", n)
+	}
+}
+
+// A refused monitoring request does not wait for a body still on its way.
+func TestMonitoringRefusalDoesNotWaitForBody(t *testing.T) {
+	setClientKeys(t, "gw-secret", "one-secret", "two-secret")
+	_, ts, _ := setup(t, yamlFor("http://up.test", "x",
+		"server: {api_key_env: TEST_GATEWAY_KEY, protect_monitoring: true, body_timeout: 1500ms}"))
+	res, body, conn, d := stalledRequest(t, ts.URL, "GET /stats", "wrong")
+	if res.StatusCode != 401 || !strings.Contains(body, "invalid_api_key") {
+		t.Errorf("want 401: %d %s", res.StatusCode, body)
+	}
+	if d > 500*time.Millisecond {
+		t.Errorf("401 after %v", d)
+	}
+	wantClosedWithin(t, conn, 3*time.Second)
+}
+
+// A reload with a forbidden header fails: the previous config stays, and keeps
+// sending its own headers.
+func TestForbiddenHeaderOnReload(t *testing.T) {
+	var title atomic.Value
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		title.Store(r.Header.Get("X-Title"))
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{}]}`)
+	}))
+	t.Cleanup(up.Close)
+	t.Setenv("TEST_PROVIDER_KEY", "k")
+	withHeaders := func(headers string) string {
+		return strings.Replace(yamlFor(up.URL, "x", ""), "TEST_PROVIDER_KEY", "TEST_PROVIDER_KEY, headers: "+headers, 1)
+	}
+	s, ts, path := setup(t, withHeaders("{X-Title: gollm}"))
+
+	writeConfig(t, path, withHeaders("{X-Title: other, host: s3cret}"))
+	err := s.Reload()
+	if err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("reload: %v", err)
+	}
+	if res, body := chat(t, ts.URL, "", `{"model":"x","messages":[]}`); res.StatusCode != 200 {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if got := title.Load(); got != "gollm" {
+		t.Errorf("X-Title = %v", got)
+	}
+}
+
+// Every error the gateway generates for a chat request ends with the request's
+// ID, the same as X-Request-ID, so a user can quote one string to find it.
+func TestGatewayErrorsCarryRequestID(t *testing.T) {
+	held, _, _ := heldUpstream(t)
+	quota := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(quota.Close)
+	t.Setenv("TEST_GATEWAY_KEY", "gateway-secret")
+	_, ts, _ := setup(t, fmt.Sprintf(`
+server: {api_key_env: TEST_GATEWAY_KEY, max_body_bytes: 2048, max_concurrent: 1, body_timeout: 200ms}
+providers:
+  p: {base_url: %s}
+  q: {base_url: %s}
+aliases:
+  fast: {targets: [{provider: p, model: real}]}
+  text: {targets: [{provider: p, model: real, unsupported: [tools]}]}
+  quota: {when_all_cooling: refuse, targets: [{provider: q, model: real}]}
+`, held.URL, quota.URL))
+
+	const key = "gateway-secret"
+	check := func(code string, res *http.Response, body string) string {
+		t.Helper()
+		var e struct {
+			Error struct{ Message, Code string }
+		}
+		if err := json.Unmarshal([]byte(body), &e); err != nil || e.Error.Code != code {
+			t.Errorf("%s: %d %s", code, res.StatusCode, body)
+			return ""
+		}
+		id := res.Header.Get("X-Request-ID")
+		if !hexID.MatchString(id) || !strings.HasSuffix(e.Error.Message, " (request "+id+")") {
+			t.Errorf("%s: X-Request-ID %q, message %q", code, id, e.Error.Message)
+		}
+		return e.Error.Message
+	}
+	send := func(code, key, body string) string {
+		t.Helper()
+		res, out := chat(t, ts.URL, key, body)
+		return check(code, res, out)
+	}
+
+	send("invalid_api_key", "wrong", `{"model":"fast"}`)
+	send("bad_json", key, `{`)
+	send("missing_model", key, `{}`)
+	send("body_too_large", key, `{"model":"fast","x":"`+strings.Repeat("a", 4096)+`"}`)
+	send("model_not_found", key, `{"model":"nope"}`)
+	send("model_too_long", key, `{"model":"`+strings.Repeat("m", 300)+`"}`)
+	res, body, _, _ := stalledUpload(t, ts.URL, key)
+	check("body_timeout", res, body)
+	send("no_compatible_target", key, `{"model":"text","tools":[{"type":"function"}]}`)
+	waitAdmitted(t, ts.URL, 0)
+	failed := send("all_targets_failed", key, `{"model":"quota"}`)
+	if !strings.Contains(failed, "q/real: ") {
+		t.Errorf("all_targets_failed lost the list of causes: %q", failed)
+	}
+	waitAdmitted(t, ts.URL, 0)
+	send("all_targets_cooling", key, `{"model":"quota"}`)
+	waitAdmitted(t, ts.URL, 0)
+	startStream(t, ts.URL, key)
+	send("gateway_busy", key, `{"model":"fast"}`)
+}
+
+// A reload that moves an alias to another provider applies to the next request;
+// the stream in progress ends whole from the old one.
+func TestProviderSwitchByReload(t *testing.T) {
+	old, release, oldCalls := heldUpstream(t)
+	var newCalls atomic.Int64
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		newCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"from p2"}}]}`)
+	}))
+	t.Cleanup(next.Close)
+	config := func(provider string) string {
+		return fmt.Sprintf(`
+providers:
+  p1: {base_url: %s}
+  p2: {base_url: %s}
+aliases:
+  fast: {targets: [{provider: %s, model: real}]}
+`, old.URL, next.URL, provider)
+	}
+	s, ts, path := setup(t, config("p1"))
+	stream, _ := startStream(t, ts.URL, "")
+
+	writeConfig(t, path, config("p2"))
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if res, body := chat(t, ts.URL, "", `{"model":"fast"}`); res.StatusCode != 200 || !strings.Contains(body, "from p2") {
+		t.Errorf("after reload: %d %s", res.StatusCode, body)
+	}
+	release <- struct{}{}
+	if rest, err := io.ReadAll(stream); err != nil || string(rest) != "\ndata: two\n\n" {
+		t.Errorf("stream: rest = %q %v", rest, err)
+	}
+	if o, n := oldCalls.Load(), newCalls.Load(); o != 1 || n != 1 {
+		t.Errorf("calls: p1 %d, p2 %d, want 1 and 1", o, n)
+	}
+}
+
+func TestExampleConfigsLoad(t *testing.T) {
+	if _, err := config.Load("../../examples/gollmd.yaml"); err != nil {
+		t.Fatal(err)
+	}
 }

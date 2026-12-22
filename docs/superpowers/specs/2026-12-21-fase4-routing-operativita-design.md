@@ -119,6 +119,13 @@ Per i client:
 
 - Lo stile del campo password della dashboard.
 
+## Correzioni dopo l'implementazione
+
+- **Metrica per client:** l'utente non usa Prometheus, quindi `gollm_client_requests_total` resta senza label `client`. I conteggi per client stanno solo in `/stats` (`clients`) e nella dashboard.
+- **Cooldown nelle metriche:** `metrics.Cooldown` registra l'ultimo cooldown come prima della fase, perché `AGENTS.md` vieta di cambiare il significato di `last_cooldown_until` e della metrica Prometheus. La scadenza effettiva, mai accorciata, è `cooldown_until` letto dal router.
+- **Header vietati:** all'elenco si aggiungono `Accept-Encoding`, `Content-Encoding`, `Expect`, `Idempotency-Key`, `X-Idempotency-Key` e `X-Request-ID`.
+- **`/readyz`:** un alias vincolato si giudica dal solo primo target.
+
 ## Accettazione
 
 - Quelle di F3, F4, F8, F9 e F11 negli obiettivi.
