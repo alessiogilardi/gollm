@@ -59,12 +59,12 @@ print(reply.choices[0].message.content)
 
 | Endpoint | Cosa fa | Chiave del gateway |
 |---|---|---|
-| `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se configurata |
-| `GET /v1/models` | Elenca gli alias | sì, se configurata |
+| `POST /v1/chat/completions` | Inoltra la richiesta, anche in streaming SSE | sì, se configurata (o quella di un client) |
+| `GET /v1/models` | Elenca gli alias | sì, se configurata (o quella di un client) |
 | `GET /healthz` | Risponde `{"status":"ok"}` | no |
 | `GET /stats` | Riepilogo del servizio, contatori, richieste recenti e 429 in JSON | no |
 | `GET /metrics` | Formato testuale Prometheus | no |
-| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, provider, modelli, 429 e richieste recenti con i tentativi espandibili | no |
+| `GET /` | Pagina web che interroga `/stats` ogni 2 secondi: riepilogo del servizio, applicazioni, provider, modelli, 429 e richieste recenti con i tentativi espandibili | no |
 
 ### ID di richiesta (`X-Request-ID`)
 
@@ -107,6 +107,7 @@ aliases:
 | `server.max_body_bytes` | 10 MiB | Oltre questa soglia risponde 413. |
 | `server.max_concurrent` | `0` (nessun limite) | Richieste di chat attive oltre le quali risponde subito 503 `gateway_busy` (`server_error`, `Retry-After: 1`), senza contattare i provider. Contano solo quelle autenticate; un reload che abbassa il limite non interrompe quelle in corso. Non può essere negativo. Questo rifiuto, come il 401 della chiave errata, arriva subito anche a un client che sta ancora inviando il corpo; se la richiesta ha un corpo, la risposta chiude la connessione. |
 | `server.body_timeout` | `30s` | Tempo massimo per ricevere il corpo della richiesta, da quando è ammessa. Allo scadere risponde 408 `body_timeout`, chiude la connessione e libera il posto. Deve essere positivo. |
+| `server.clients` | assente | Mappa nome → variabile con la chiave di quel client, per esempio `clients: {app1: APP1_KEY}`. Le richieste fatte con quella chiave portano il nome del client (vedi [Sicurezza](#sicurezza)). La chiave di `server.api_key_env`, se c'è, resta valida. Una variabile vuota, o due variabili con la stessa chiave, impediscono l'avvio e il reload. |
 | `server.passthrough` | `true` | Se `false`, un nome `provider/modello` riceve 404 `model_not_found`, la stessa risposta di un modello sconosciuto, senza chiamare nessun provider: si usano solo gli alias. |
 | `timeouts.stream_header` | `30s` | Attesa degli header, richieste in streaming. |
 | `timeouts.header` | `120s` | Attesa degli header, richieste non in streaming. |
@@ -206,7 +207,7 @@ Con `--access-log` (spento di default) ogni richiesta a `/v1/chat/completions`, 
 scrive su stderr una riga `msg=request` con `id` (lo stesso di `X-Request-ID`), `alias`
 (`_passthrough` per una richiesta `provider/modello`, vuoto se la richiesta è stata rifiutata
 prima di conoscerlo: chiave errata, corpo non valido, modello sconosciuto), `client`
-(per ora vuoto), `outcome`, `status`, `duration_ms`, `first_byte_ms` (`<nil>` se al client non è
+(il nome del client, vuoto per la chiave del gateway o senza chiavi), `outcome`, `status`, `duration_ms`, `first_byte_ms` (`<nil>` se al client non è
 stato scritto nulla), il numero di tentativi (`attempts`) e, per ognuno, `attempt.N.provider`,
 `.model`, `.status`, `.class` e `.upstream_id`. La riga non contiene prompt, risposte o corpi
 d'errore. L'unico valore preso dagli header è `attempt.N.upstream_id`, l'`X-Request-Id` del
@@ -219,6 +220,15 @@ provider, utile per chiedere assistenza anche sui tentativi falliti.
 - Se ascolti sulla rete (`--listen 0.0.0.0:8080`) configura `server.api_key_env`. `/stats`,
   `/metrics` e la pagina web restano aperti: mostrano provider, modelli e conteggi, mai chiavi
   o contenuti.
+- Con `server.clients` ogni applicazione ha la sua chiave e il suo nome: `auth` accetta la
+  chiave di `server.api_key_env` (richiesta senza nome, contata come `_default`) o quella di un
+  client, confrontandola a tempo costante con tutte le chiavi configurate, senza fermarsi alla
+  prima uguale. Senza `server.api_key_env` e senza `server.clients` l'accesso resta libero.
+- Un nome di client non può essere vuoto, contenere `/` o iniziare con `_` (riservato a
+  `_default` e `_other`). Due client sulla stessa variabile, o un client sulla variabile di
+  `server.api_key_env`, sono un errore di configurazione. Due variabili diverse con la stessa
+  chiave, fra client o con `server.api_key_env`, fanno fallire avvio e reload: una chiave deve
+  indicare un solo client. I messaggi nominano le variabili, mai i valori.
 - Il gateway parla HTTP. Fuori da una rete fidata mettici davanti un proxy con TLS.
 
 ## Contratto del sottoprocesso
@@ -503,8 +513,9 @@ Accanto ai campi di sempre (`uptime_seconds`, `providers`, `targets`, `recent`, 
 | Campo | Contenuto |
 |---|---|
 | `service` | `inflight`, `outcomes` (richieste per esito), `failovers`, `p95_total_ms` e `p95_first_byte_ms` sugli ultimi 100 campioni, `window` (campioni dietro a `p95_total_ms`), `usage_coverage` (`json` e `sse`, ciascuno `{reported, total}`) |
-| `requests` | le ultime 100 richieste finite, la più recente prima: `id`, `time`, `alias`, `client` (assente fino a quando le chiavi avranno un nome), `stream`, `outcome`, `reason` (il codice di un rifiuto locale), `status`, `duration_ms`, `first_byte_ms` (`null` se non è stato scritto nulla), `prompt_tokens`, `completion_tokens`, `usage_partial` e `attempts` |
+| `requests` | le ultime 100 richieste finite, la più recente prima: `id`, `time`, `alias`, `client` (il nome del client, assente per la chiave del gateway o senza chiavi), `stream`, `outcome`, `reason` (il codice di un rifiuto locale), `status`, `duration_ms`, `first_byte_ms` (`null` se non è stato scritto nulla), `prompt_tokens`, `completion_tokens`, `usage_partial` e `attempts` |
 | `evicted_requests` | quante richieste sono uscite da `requests` per far posto alle nuove |
+| `clients` | una riga per client, in ordine di nome: `name`, `requests`, `outcomes` (richieste per esito), `prompt_tokens`, `completion_tokens`. `_default` raccoglie le richieste con la chiave del gateway o senza chiave (compresi i rifiuti per chiave errata); oltre 50 nomi le altre finiscono in `_other`. La dashboard le mostra nella sezione "Applicazioni" |
 | `targets[].cooldown_active` | `true` se il target è in cooldown adesso, secondo il router |
 | `targets[].cooldown_until` | fine del cooldown in corso (assente se non c'è); la riga aggregata `_other` non lo mostra. `last_cooldown_until` è la scadenza più lontana registrata, anche se già passata (un cooldown successivo più breve non la sostituisce; su `_other` è la massima fra i modelli aggregati) |
 
