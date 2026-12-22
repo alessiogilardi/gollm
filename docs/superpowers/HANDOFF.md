@@ -1,6 +1,6 @@
 # Handoff · piano di miglioramento di gollm
 
-Sessione del 21–22 dicembre 2026. **Fasi 0–3** pushate (`v0.0.0`–`v0.3.0`). **Fase 4** unita in `main` il 22 dicembre (`645a308`), non pushata. Si riparte con la **fase 5**, in modalità subagent-driven.
+Sessione del 21–22 dicembre 2026. **Fasi 0–3** pushate (`v0.0.0`–`v0.3.0`). **Fase 4** unita in `main` il 22 dicembre (`645a308`), non pushata. La **fase 5 è annullata** dall'utente il 22 dicembre: storico e costi, se serviranno, saranno un componente separato che legge quello che gollm già espone (`/stats`, `/metrics`, `--access-log`). Il piano è concluso.
 
 ## Fase 0: esito
 
@@ -57,7 +57,7 @@ Sessione del 21–22 dicembre 2026. **Fasi 0–3** pushate (`v0.0.0`–`v0.3.0`)
   - un costo doppio di analisi per chiavi JSON con escape;
   - il limite di 1000 cooldown che ora conta di più;
   - alcune formulazioni nel README.
-- Prossima fase: 5.
+- Fase 5 annullata: vedi sopra.
 
 ## Fase 3: esito
 
