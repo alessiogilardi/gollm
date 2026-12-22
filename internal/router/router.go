@@ -39,8 +39,17 @@ type cooldown struct {
 type Router struct {
 	mu    sync.Mutex
 	until map[Key]cooldown
-	next  map[string]uint  // round-robin position per alias
+	next  map[turn]uint    // round-robin positions
 	now   func() time.Time // replaced in tests
+}
+
+// turn identifies a round-robin rotation: one per alias and per set of
+// needs, so that requests with different needs, which rotate over different
+// targets, do not skew each other's turns. Aliases come from the
+// configuration and Needs has four values: the map stays bounded.
+type turn struct {
+	alias string
+	needs Needs
 }
 
 // Plan is what to do with one request.
@@ -53,7 +62,7 @@ type Plan struct {
 func New() *Router {
 	return &Router{
 		until: map[Key]cooldown{},
-		next:  map[string]uint{},
+		next:  map[turn]uint{},
 		now:   time.Now,
 	}
 }
@@ -142,8 +151,9 @@ func (r *Router) order(alias string, a config.Alias, needs Needs) ([]config.Targ
 
 	start := 0
 	if a.Strategy == config.RoundRobin {
-		start = int(r.next[alias] % uint(len(targets)))
-		r.next[alias]++
+		k := turn{alias, needs}
+		start = int(r.next[k] % uint(len(targets)))
+		r.next[k]++
 	}
 
 	now := r.now()

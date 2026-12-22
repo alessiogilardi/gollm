@@ -344,6 +344,26 @@ aliases:
 	}
 }
 
+func TestMixedNeedsDoNotSkewTurns(t *testing.T) {
+	r := New()
+	c := testConfig(t, "round-robin", false)
+	a := c.Aliases["x"]
+	a.Targets = slices.Clone(a.Targets)
+	a.Targets[1].Unsupported = []string{config.Tools}
+	c.Aliases["x"] = a
+	// Plain requests alternate even with tool requests in between.
+	var plain []string
+	for range 4 {
+		plain = append(plain, planWith(t, r, c, Needs{}))
+		if got := planWith(t, r, c, Needs{Tools: true}); got != "a/m1" {
+			t.Fatalf("tool plan = %q", got)
+		}
+	}
+	if want := []string{"a/m1", "b/m2", "a/m1", "b/m2"}; !slices.Equal(plain, want) {
+		t.Errorf("plain plans = %v, want %v", plain, want)
+	}
+}
+
 func TestPinnedIncompatible(t *testing.T) {
 	for _, refuse := range []bool{false, true} {
 		r := New()

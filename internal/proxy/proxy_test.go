@@ -2156,6 +2156,15 @@ func TestCapabilities(t *testing.T) {
 		{`{"messages":[{"content":[{"Type":"text","type":"image_url"}]}]}`, true, false},
 		{`{"messages":[{"Content":[{"type":"image_url"}]}]}`, false, false},
 		{`{"messages":[{"content":[{"type":"image\u005furl"}]}]}`, true, false},
+		{`{"messages":[{"cont\u0065nt":[{"typ\u0065":"image_url"}]}]}`, true, false},
+		// The last of duplicate keys counts, as in encoding/json.
+		{`{"messages":[{"content":[{"type":"image_url","type":"text"}]}]}`, false, false},
+		{`{"messages":[{"content":[{"type":"image_url"}],"content":"x"}]}`, false, false},
+		{`{"messages":[{"content":[{"type":["image_url"]},{"type":{"a":"image_url"}}]}]}`, false, false},
+		{`{"messages":[{"content":[{"text":"]}{[\"","type":"image_url"}]}]}`, true, false},
+		{`{"messages":[{"x":[1,{"a":"}"}],"content":[{"n":-1.5e3,"b":true,"z":null,"type":"image_url"}]}]}`, true, false},
+		{`{"messages":[1,"s",null,[],{"content":[1,null,"image_url",{"type":"image_url"}]}]}`, true, false},
+		{`{"messages":{"content":[{"type":"image_url"}]}}`, false, false},
 		{`{"messages":[{"role":"user"},{"content":[{"type":"text"},{"type":"image_url"}]}],"tools":[{}]}`, true, true},
 	}
 	for _, tc := range cases {
@@ -2219,5 +2228,22 @@ func TestIncompatibleTargetNotCalled(t *testing.T) {
 	}
 	if a.calls.Load() != 1 || b.calls.Load() != 1 {
 		t.Errorf("calls = %d, %d, want 1, 1", a.calls.Load(), b.calls.Load())
+	}
+}
+
+func TestDetectNeedsDoesNotAllocate(t *testing.T) {
+	// Many messages and parts, and a long text: nothing is copied or kept.
+	many := strings.Repeat(`{},`, 10000)
+	body := `{"messages":[` + many + `{"role":"user","content":[` + many +
+		`{"type":"text","text":"` + strings.Repeat(`a\"`, 10000) + `"}]}],"tools":[{"type":"function"}]}`
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectNeeds(fields); got != (router.Needs{Tools: true}) {
+		t.Fatalf("needs = %+v", got)
+	}
+	if n := testing.AllocsPerRun(10, func() { detectNeeds(fields) }); n != 0 {
+		t.Errorf("allocations = %v, want 0", n)
 	}
 }

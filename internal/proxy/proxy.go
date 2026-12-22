@@ -182,63 +182,6 @@ func appendAttempt(rec *metrics.Request, a metrics.Attempt) {
 	}
 }
 
-// detectNeeds finds what a request uses among the capabilities a target can
-// declare unsupported: tools with a non-empty tools array, images with a
-// message content part of type image_url. Only the types of the content parts
-// are decoded, so a text that mentions image_url does not count. A field that
-// does not decode needs nothing: the provider judges the request.
-func detectNeeds(fields map[string]json.RawMessage) router.Needs {
-	var needs router.Needs
-	// fields holds valid JSON values: an array is non-empty unless its first
-	// byte after '[' and any space is ']'.
-	if t := fields["tools"]; len(t) > 0 && t[0] == '[' {
-		rest := bytes.TrimLeft(t[1:], " \t\r\n")
-		needs.Tools = len(rest) > 0 && rest[0] != ']'
-	}
-	// Maps, not structs: encoding/json matches struct fields regardless of
-	// case, and an extra "Type" key must not stand for "type".
-	var messages []map[string]imageParts
-	if json.Unmarshal(fields["messages"], &messages) == nil {
-		for _, m := range messages {
-			needs.Images = needs.Images || bool(m["content"])
-		}
-	}
-	return needs
-}
-
-// imageParts is true for a message content that is an array with a part of
-// type image_url. Every value of a message decodes through it, from the body
-// in place: a text content is skipped, not copied.
-type imageParts bool
-
-func (p *imageParts) UnmarshalJSON(b []byte) error {
-	if len(b) == 0 || b[0] != '[' {
-		return nil
-	}
-	var parts []map[string]partType
-	if json.Unmarshal(b, &parts) != nil {
-		return nil
-	}
-	for _, part := range parts {
-		if part["type"] {
-			*p = true
-		}
-	}
-	return nil
-}
-
-// partType is true for the string "image_url". Every value of a content part
-// decodes through it: only short strings are decoded.
-type partType bool
-
-func (p *partType) UnmarshalJSON(b []byte) error {
-	var s string
-	if len(b) > 0 && b[0] == '"' && len(b) <= 64 && json.Unmarshal(b, &s) == nil {
-		*p = s == "image_url"
-	}
-	return nil
-}
-
 // rejection is a request refused by the gateway before any attempt.
 type rejection struct {
 	status        int
