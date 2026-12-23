@@ -1,5 +1,6 @@
 # Example configuration of gollmd.
-# Model names checked against the providers' documentation on 2026-12-20.
+# Model names checked against the providers' documentation on 2026-12-20
+# (Anthropic on 2026-12-23).
 # Providers retire models often: check them again if you get a 404.
 
 # server:
@@ -52,6 +53,12 @@ providers:
     # headers:
     #   HTTP-Referer: https://example.com
     #   X-Title: gollm
+  # Paid. Anthropic's OpenAI-compatible endpoint: see README.md for its limits.
+  # In no alias: call it as "anthropic/claude-sonnet-5-6".
+  anthropic:
+    base_url: https://api.anthropic.com/v1
+    api_key_env: ANTHROPIC_API_KEY
+    include_usage: true
 
 aliases:
   fast:

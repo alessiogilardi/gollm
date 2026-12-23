@@ -7,7 +7,8 @@ quali provider usare, e in che ordine, lo decide la config del gateway.
 ```
 progetto ──> gollmd ──> Groq
                    ├──> Google Gemini
-                   └──> OpenRouter
+                   ├──> OpenRouter
+                   └──> Anthropic
 ```
 
 Pensato per un Raspberry Pi 3: circa 12 MB di RAM a riposo, una sola dipendenza (il parser YAML).
@@ -18,7 +19,7 @@ Serve Go 1.27 o successivo.
 
 ```sh
 make build                      # crea dist/gollmd per questa macchina
-export GROQ_API_KEY=... GEMINI_API_KEY=... OPENROUTER_API_KEY=...
+export GROQ_API_KEY=... GEMINI_API_KEY=... OPENROUTER_API_KEY=... ANTHROPIC_API_KEY=...
 ./dist/gollmd --config examples/gollmd.yaml
 ```
 
@@ -201,6 +202,26 @@ incompatibile risponde `no_compatible_target`: non passa alla seconda.
   erano tutti timeout, altrimenti `502`, con l'elenco dei tentativi.
 
 Il cooldown riguarda la coppia **provider + modello**.
+
+### Anthropic (Claude)
+
+Il provider `anthropic` dell'esempio usa l'[endpoint compatibile con OpenAI](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk)
+di Anthropic: basta `ANTHROPIC_API_KEY`. Non è in nessun alias, perché è a pagamento: si chiama con
+`model="anthropic/claude-sonnet-5-6"` (o `claude-opus-5-6`, `claude-haiku-5-5`), quindi non compare
+in `GET /v1/models`. Con `server.passthrough: false` va messo in un alias.
+
+Limiti dell'endpoint, secondo la documentazione di Anthropic al 2026-12-23:
+
+- con Claude 4.7 e successivi, `temperature` sotto 1 o `top_p` diverso da 0.99 ricevono `400`;
+- `response_format` accetta solo `json_schema` con `strict: true`: `json_object` e `text`
+  ricevono `400`;
+- `reasoning_effort` e il campo `strict` dei tool sono ignorati;
+- non c'è il prompt caching;
+- Anthropic lo presenta come pensato per provare i modelli, non per la produzione.
+
+Il `400` non fa scattare il failover: in un alias con più provider torna al client. Se la chiave
+richiede di scegliere il workspace, aggiungi al provider
+`headers: {anthropic-workspace-id: <id>}`.
 
 ### `include_usage`: perché è spento
 
