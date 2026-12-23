@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## v0.5.0 (2026-12-23)
+
+### Features
+
+- ✨ Add Anthropic as a provider in the example config ([`ced85e7`](https://github.com/alessiogilardi/gollm/commit/ced85e71613aa4cf90c8beca04301e9636fd744c))
+
 ## v0.4.0 (2026-12-22)
 
 ### Features
